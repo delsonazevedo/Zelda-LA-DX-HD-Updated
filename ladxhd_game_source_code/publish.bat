@@ -85,6 +85,10 @@ echo Publishing MacOS x64...
 wsl bash -c "%WSL_PREFIX% publish ProjectZ.MacOS/ProjectZ.MacOS.csproj -c Release -f net8.0 -r osx-x64 --no-restore -p:PublishProfile=FolderProfile_MacOS_x64"
 if %errorlevel% neq 0 ( echo MacOS x86_64 build failed! & pause & exit /b 1 )
 
+echo Building Switch (NativeAOT)...
+call ProjectZ.Switch\build-switch.bat
+if %errorlevel% neq 0 ( echo Switch build failed! & pause & exit /b 1 )
+
 ::───────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 :: Clean up unnecessary files
 ::───────────────────────────────────────────────────────────────────────────────────────────────────────────────────

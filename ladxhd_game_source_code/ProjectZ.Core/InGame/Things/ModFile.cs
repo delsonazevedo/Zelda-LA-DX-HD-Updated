@@ -10,6 +10,12 @@ namespace ProjectZ.InGame.Things
     {
         public static void Parse(string modFile, dynamic inputClass)
         {
+        #if SWITCH
+            // NativeAOT does not support C# 'dynamic' keyword (RuntimeBinder).
+            // Skip mod file loading on Switch to avoid crashes.
+            return;
+        #endif
+
             ParseAdvanced(SaveManager.GetAdvancedFile(), inputClass);
 
             if (!GameFS.Exists(modFile))
@@ -38,6 +44,10 @@ namespace ProjectZ.InGame.Things
 
         public static void ParseStatic(string modFile, Type inputClass)
         {
+        #if SWITCH
+            return;
+        #endif
+
             ParseAdvancedStatic(SaveManager.GetAdvancedFile(), inputClass);
 
             if (!GameFS.Exists(modFile))

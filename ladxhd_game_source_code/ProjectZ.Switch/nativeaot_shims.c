@@ -1,0 +1,1324 @@
+/*
+ * nativeaot_shims.c
+ *
+ * Stub/shim implementations for glibc/POSIX symbols that the NativeAOT runtime
+ * (compiled for linux-arm64) expects but are not available in newlib/libnx.
+ *
+ * FIXES vs previous version:
+ *  - stderr initialisation: no longer uses __sf[] directly (unsafe ordering).
+ *    Instead we provide a late-init via __attribute__((constructor(200))) and
+ *    fall back to /dev/null if the real stderr isn't ready yet.
+ *  - mmap64: improved to better match GC expectations (MAP_FIXED, MAP_ANON).
+ *  - Added early crash-log to SD card so panics before Main() are visible.
+ */
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <errno.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+
+extern void *__real_malloc(size_t size);
+extern void *__real_calloc(size_t num, size_t size);
+extern void *__real_realloc(void *ptr, size_t size);
+
+void *__wrap_malloc(size_t size) {
+    void *ptr = __real_malloc(size);
+    if (ptr) memset(ptr, 0, size);
+    return ptr;
+}
+
+void *__wrap_calloc(size_t num, size_t size) {
+    void *ptr = __real_calloc(num, size);
+    if (ptr) memset(ptr, 0, num * size); // Calloc naturally zeroes, but enforcing
+    return ptr;
+}
+
+void *__wrap_realloc(void *ptr, size_t size) {
+    void *new_ptr = __real_realloc(ptr, size);
+    return new_ptr;
+}
+
+int posix_memalign(void **memptr, size_t alignment, size_t size) {
+    if (!memptr) return EINVAL;
+    void *ptr = aligned_alloc(alignment, size);
+    if (!ptr) return ENOMEM;
+    memset(ptr, 0, size);
+    *memptr = ptr;
+    return 0;
+}
+
+/* ========================================================================== */
+/*  Early crash log — writes a marker to SD card as soon as possible.        */
+/*  This lets us see crashes that happen before Main() / C# code runs.       */
+/* ========================================================================== */
+
+/* ========================================================================== */
+/*  TLS (Thread Local Storage) setup for NativeAOT on Switch                  */
+/*                                                                            */
+/*  NativeAOT linux-arm64 uses TPIDR_EL0 as a pointer to the ELF TLS block.  */
+/*  __GetThreadStaticBase reads: tpidr_el0 + offset -> thread static pointer  */
+/*                                                                            */
+/*  On Switch, TPIDR_EL0 is unused by Horizon OS (TPIDRRO_EL0 is used for    */
+/*  the kernel TLS). We allocate our own TLS block and set TPIDR_EL0 to it.  */
+/* ========================================================================== */
+
+#define AOT_TLS_SIZE  65536  /* 64KB for NativeAOT thread statics */
+
+static __attribute__((aligned(4096))) char g_main_tls_block[AOT_TLS_SIZE] = {0};
+
+static inline void setup_aot_tls(void *tls_block) {
+    /* NativeAOT reads from tpidr_el0 + small_offset to get thread static bases.
+       Set tpidr_el0 to point to our zeroed TLS block. The runtime will
+       populate it via GetInlinedThreadStaticBaseSlow on first access. */
+    __asm__ volatile ("msr tpidr_el0, %0" : : "r" (tls_block));
+}
+
+/* Module base address for dl_iterate_phdr */
+static void *s_module_base = NULL;
+
+static void _atexit_handler(void) {
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) { fprintf(f, "[shim] atexit handler - process terminating\n"); fflush(f); fclose(f); }
+}
+
+__attribute__((constructor(101)))
+static void _early_log_init(void) {
+    /* Set up TLS for the main thread */
+    memset(g_main_tls_block, 0, AOT_TLS_SIZE);
+    setup_aot_tls(g_main_tls_block);
+    atexit(_atexit_handler);
+
+    /* Store module base for dl_iterate_phdr.
+       _start is at the base of the NRO in memory. */
+    extern char _start[];
+    s_module_base = (void *)_start;
+
+    /* Force the .NET CoreCLR GC Heap Hard Limit to ~128MB so it does not fail
+       to VirtualReserve large continuous mappings in libnx's constrained heap.
+       Using hex format exactly as supported by .NET */
+    setenv("DOTNET_GCHeapHardLimit", "8000000", 1);
+
+    /* Try to open a log file on the SD card early. If this succeeds we know
+       the romfs / sdmc is mounted and basic libc is working. */
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "w");
+    if (f) {
+        fprintf(f, "[boot] nativeaot_shims constructors running\n");
+        fflush(f);
+        fclose(f);
+    }
+}
+
+/* ========================================================================== */
+/*  errno - glibc uses __errno_location(), newlib uses a different mechanism  */
+/* ========================================================================== */
+
+static void _trace(const char *func) {
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) { fprintf(f, "[shim] %s\n", func); fclose(f); }
+}
+
+int *__errno_location(void) {
+    return &errno;
+}
+
+/* ========================================================================== */
+/*  stderr as a symbol                                                        */
+/*                                                                            */
+/*  OLD (BROKEN) approach: used &__sf[2] in a constructor, which races with  */
+/*  the newlib init order and could fire before stdio was ready.              */
+/*                                                                            */
+/*  NEW approach: we declare stderr as a weak alias pointing to a safe        */
+/*  fallback. Priority 200 fires after newlib's own priority-100 inits.      */
+/*  We read the actual stderr pointer from the reent struct at that point.   */
+/* ========================================================================== */
+
+#include <sys/reent.h>
+#undef stderr
+FILE *stderr = NULL;   /* starts NULL — safe if accessed before init */
+
+__attribute__((constructor(200)))
+static void _init_stderr(void) {
+    /* _REENT is the newlib per-thread reent pointer; _stderr is the file
+       pointer stored inside it. This is safe at priority 200 because newlib
+       initialises its reent structure during C runtime startup (crt0). */
+    struct _reent *r = _REENT;
+    if (r && r->_stderr) {
+        stderr = r->_stderr;
+    }
+    
+    /* Redirect stderr to SD card so NativeAOT fatal errors are captured! */
+    if (stderr != NULL) {
+        stderr = freopen("sdmc:/switch/zelda-ladxhd/native_stderr.log", "w", stderr);
+    } else {
+        stderr = fopen("sdmc:/switch/zelda-ladxhd/native_stderr.log", "w");
+    }
+    if (!stderr) {
+        stderr = fopen("/dev/null", "w");
+    }
+    if (stderr) {
+        /* Disable buffering so abort() doesn't lose logs */
+        setvbuf(stderr, NULL, _IONBF, 0);
+    }
+
+    /* Update the boot log now that stderr is set up. */
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) {
+        fprintf(f, "[boot] stderr redirected to native_stderr.log\n");
+        fflush(f);
+        fclose(f);
+    }
+}
+
+/* ========================================================================== */
+/*  __security_cookie override                                                */
+/*                                                                            */
+/*  The NativeAOT runtime's __security_cookie lands in .data.rel.ro which     */
+/*  the NRO loader (hbl) maps as Read-only (type=9/CodeMutable, perm=1).     */
+/*  PalVirtualProtect tries mprotect -> svcSetMemoryPermission but fails      */
+/*  because CodeMutable doesn't allow permission changes.                     */
+/*                                                                            */
+/*  Fix: provide our own __security_cookie in .data (truly RW). With          */
+/*  --allow-multiple-definition, our definition wins because nativeaot_shims  */
+/*  comes first in link order.                                                */
+/* ========================================================================== */
+
+unsigned long long __security_cookie __attribute__((section(".data"), used)) = 0;
+
+/* ========================================================================== */
+/*  Exit interception — log when the runtime exits so we know why             */
+/* ========================================================================== */
+
+void _exit(int status) __attribute__((noreturn));
+
+/* Override abort() to log before terminating */
+void abort(void) __attribute__((noreturn));
+void abort(void) {
+    /* Flush all streams first */
+    if (stderr) fflush(stderr);
+    fflush(NULL); /* flush all open streams */
+
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) {
+        fprintf(f, "[shim] abort() called!\n");
+
+        void *lr = __builtin_return_address(0);
+        fprintf(f, "[shim] abort caller: %p\n", lr);
+
+        /* Read NativeAOT crash info buffer (weak symbol - may not exist) */
+        extern char g_CrashInfoBuffer[] __attribute__((weak));
+        if (&g_CrashInfoBuffer != NULL && g_CrashInfoBuffer[0] != '\0') {
+            fprintf(f, "[FAILFAST] %s\n", g_CrashInfoBuffer);
+        }
+
+        fflush(f);
+        fclose(f);
+    }
+
+    /* Copy native_stderr.log content to boot.log */
+    FILE *src = fopen("sdmc:/switch/zelda-ladxhd/native_stderr.log", "r");
+    if (src) {
+        f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+        if (f) {
+            char buf[512];
+            while (fgets(buf, sizeof(buf), src))
+                fprintf(f, "[stderr] %s", buf);
+            fflush(f);
+            fclose(f);
+        }
+        fclose(src);
+    }
+    _exit(134);
+}
+
+/* Override exit() to log before terminating */
+void exit(int status) __attribute__((noreturn));
+void exit(int status) {
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) {
+        fprintf(f, "[shim] exit(%d) called!\n", status);
+        fflush(f);
+        fclose(f);
+    }
+    /* Also try to flush native_stderr in case there's an exception message */
+    if (stderr) fflush(stderr);
+    _exit(status);
+}
+
+/* ========================================================================== */
+/*  NativeAOT FailFast interception                                           */
+/*  RaiseFailFastException is called for fatal runtime errors.                */
+/*  Intercept the crash dump function to log the error before abort.          */
+/* ========================================================================== */
+
+/* Intercept RaiseFailFastException to capture caller info */
+extern void __real_RaiseFailFastException(void);
+
+void __wrap_RaiseFailFastException(void) {
+    void *caller = __builtin_return_address(0);
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) {
+        fprintf(f, "[FAILFAST] RaiseFailFastException called from %p\n", caller);
+        fflush(f);
+        fclose(f);
+    }
+    __real_RaiseFailFastException();
+}
+
+/* ========================================================================== */
+/*  Dynamic loading - Switch has no dynamic linker                            */
+/* ========================================================================== */
+
+/* MonoGame uses FuncLoader which calls dlopen/dlsym at runtime to load
+   SDL2, OpenAL, etc. Since we link statically, we need dlopen to return
+   a fake handle and dlsym to resolve symbols from our static link. */
+
+/* Fake handle values */
+#define FAKE_HANDLE_SDL2    ((void *)0x1)
+#define FAKE_HANDLE_OPENAL  ((void *)0x2)
+#define FAKE_HANDLE_SELF    ((void *)0x3)
+
+static char s_dlerror_msg[256] = "";
+
+void *dlopen(const char *filename, int flags) {
+    (void)flags;
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+
+    if (!filename) {
+        if (f) { fprintf(f, "[shim] dlopen(NULL) -> SELF\n"); fclose(f); }
+        return FAKE_HANDLE_SELF;
+    }
+
+    if (f) { fprintf(f, "[shim] dlopen(%s)\n", filename); fclose(f); }
+
+    if (strstr(filename, "SDL2") || strstr(filename, "sdl2"))
+        return FAKE_HANDLE_SDL2;
+    if (strstr(filename, "openal") || strstr(filename, "OpenAL") || strstr(filename, "soft_oal"))
+        return FAKE_HANDLE_OPENAL;
+    /* For any other library, return a generic handle - symbols are all
+       statically linked so dlsym will find them regardless */
+    if (strstr(filename, ".so") || strstr(filename, ".dylib"))
+        return FAKE_HANDLE_SELF;
+
+    snprintf(s_dlerror_msg, sizeof(s_dlerror_msg), "dlopen: %s not found", filename);
+    return NULL;
+}
+
+int dlclose(void *handle) { (void)handle; return 0; }
+
+void *dlsym(void *handle, const char *symbol) {
+    (void)handle;
+    if (!symbol) return NULL;
+
+    /* All SDL2, OpenAL, and GL functions are statically linked.
+       Use the linker-generated symbol table to find them.
+       We declare them as weak externs so missing ones return NULL
+       instead of causing a link error. */
+
+    /* Use a helper macro to look up symbols by name */
+    #define TRY_SYM(name) do { \
+        extern void name(void) __attribute__((weak)); \
+        if (strcmp(symbol, #name) == 0) return (void *)&name; \
+    } while(0)
+
+    /* For SDL2, OpenAL, GL - the functions are already linked.
+       We can use __attribute__((weak)) extern declarations to probe,
+       but that requires listing every function.
+
+       Better approach: the symbol is in our global symbol table since
+       everything is statically linked. We can use a different trick:
+       scan the ELF symbol table at runtime. But that's complex.
+
+       Simplest approach: just return the address of the symbol using
+       a GNU extension or dlsym(RTLD_DEFAULT). Since we don't have a
+       real dlsym, we need another way.
+
+       PRAGMATIC FIX: MonoGame's FuncLoader calls dlsym and stores
+       the result as a function pointer. Since all SDL2/OpenAL/GL
+       functions are statically linked, we can use the linker's
+       --export-dynamic to make them findable, and use our own
+       simple symbol lookup table for the most critical ones. */
+
+    /* First check system/shim functions that the runtime looks up dynamically.
+       These are our own shim functions defined later in this file. */
+    extern int uname(void *);
+    extern char *dlerror(void);
+    extern int stat64(const char *, struct stat *);
+    extern int open64(const char *, int, ...);
+    extern FILE *fopen64(const char *, const char *);
+    extern const unsigned char *__wrap_glGetString(unsigned int name);
+
+    /* Return our wrapped glGetString instead of the real one */
+    if (strcmp(symbol, "glGetString") == 0)
+        return (void *)(uintptr_t)&__wrap_glGetString;
+    /* Return our wrapped SDL_GL_GetProcAddress that intercepts GL lookups */
+    extern void *__wrap_SDL_GL_GetProcAddress(const char *proc);
+    if (strcmp(symbol, "SDL_GL_GetProcAddress") == 0)
+        return (void *)(uintptr_t)&__wrap_SDL_GL_GetProcAddress;
+
+    #define SYS_SYM(name) if (strcmp(symbol, #name) == 0) return (void *)(uintptr_t)&name
+    SYS_SYM(dlopen);
+    SYS_SYM(dlclose);
+    SYS_SYM(dlsym);
+    SYS_SYM(dlerror);
+    SYS_SYM(uname);
+    SYS_SYM(getcwd);
+    SYS_SYM(realpath);
+    SYS_SYM(stat64);
+    SYS_SYM(open64);
+    SYS_SYM(fopen64);
+    #undef SYS_SYM
+
+    /* Look up in our static symbol table (generated from libSDL2.a, libopenal.a, etc) */
+    extern void *dlsym_lookup(const char *name);
+    void *addr = dlsym_lookup(symbol);
+
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) { fprintf(f, "[shim] dlsym(%s) -> %p\n", symbol, addr); fclose(f); }
+
+    if (!addr)
+        snprintf(s_dlerror_msg, sizeof(s_dlerror_msg), "dlsym: %s not found", symbol);
+    return addr;
+}
+
+char *dlerror(void) { return s_dlerror_msg[0] ? s_dlerror_msg : "no error"; }
+int dladdr(const void *addr, void *info) { return 0; }
+
+/* ---- dl_iterate_phdr ---- */
+/* NativeAOT uses this to find .eh_frame for stack unwinding during exception
+   handling. We need to provide the NRO's program headers so the unwinder
+   can locate the EH frame data. */
+
+/* ELF types for dl_iterate_phdr (newlib doesn't have link.h) */
+#include <elf.h>
+
+typedef Elf64_Phdr ElfPhdr;
+typedef Elf64_Addr ElfAddr;
+
+struct dl_phdr_info {
+    ElfAddr        dlpi_addr;
+    const char    *dlpi_name;
+    const ElfPhdr *dlpi_phdr;
+    uint16_t       dlpi_phnum;
+};
+
+extern char __rodata_start[];
+extern char __eh_frame_hdr_start[];
+extern char __eh_frame_hdr_end[];
+
+int dl_iterate_phdr(int (*callback)(struct dl_phdr_info *info, size_t size, void *data),
+                    void *data) {
+    if (!s_module_base) {
+        _trace("dl_iterate_phdr (no base!)");
+        return 0;
+    }
+
+    /* Build a minimal set of program headers matching our NRO layout.
+       The key one NativeAOT needs is PT_GNU_EH_FRAME or PT_LOAD covering
+       the .eh_frame section. We provide the LOAD segments. */
+    #define PT_GNU_EH_FRAME 0x6474e550
+
+    ElfAddr base = (ElfAddr)(uintptr_t)s_module_base;
+    ElfAddr rodata_off = (ElfAddr)(uintptr_t)__rodata_start - base;
+
+    ElfPhdr phdrs[4];
+    memset(phdrs, 0, sizeof(phdrs));
+
+    /* All p_vaddr are offsets relative to module base (dlpi_addr) */
+
+    /* Segment 0: .text (RE) */
+    phdrs[0].p_type = PT_LOAD;
+    phdrs[0].p_flags = PF_R | PF_X;
+    phdrs[0].p_vaddr = 0;
+    phdrs[0].p_memsz = rodata_off;
+    phdrs[0].p_offset = 0;
+    phdrs[0].p_filesz = phdrs[0].p_memsz;
+    phdrs[0].p_align = 0x1000;
+
+    /* Segment 1: rodata (R) - contains .eh_frame */
+    phdrs[1].p_type = PT_LOAD;
+    phdrs[1].p_flags = PF_R;
+    phdrs[1].p_vaddr = rodata_off;
+    phdrs[1].p_memsz = 0x100000;
+    phdrs[1].p_offset = rodata_off;
+    phdrs[1].p_filesz = phdrs[1].p_memsz;
+    phdrs[1].p_align = 0x1000;
+
+    /* Segment 2: data (RW) */
+    phdrs[2].p_type = PT_LOAD;
+    phdrs[2].p_flags = PF_R | PF_W;
+    phdrs[2].p_vaddr = rodata_off + phdrs[1].p_memsz;
+    phdrs[2].p_memsz = 0x1000000;
+    phdrs[2].p_offset = phdrs[2].p_vaddr;
+    phdrs[2].p_filesz = phdrs[2].p_memsz;
+    phdrs[2].p_align = 0x1000;
+
+    /* PT_GNU_EH_FRAME - points to .eh_frame_hdr for stack unwinding.
+       p_vaddr must be RELATIVE to module base (dlpi_addr), not absolute. */
+    ElfAddr eh_hdr_vaddr = (ElfAddr)(uintptr_t)__eh_frame_hdr_start - base;
+    ElfAddr eh_hdr_size  = (ElfAddr)((uintptr_t)__eh_frame_hdr_end - (uintptr_t)__eh_frame_hdr_start);
+    phdrs[3].p_type = PT_GNU_EH_FRAME;
+    phdrs[3].p_flags = PF_R;
+    phdrs[3].p_vaddr = eh_hdr_vaddr;
+    phdrs[3].p_offset = eh_hdr_vaddr;
+    phdrs[3].p_filesz = eh_hdr_size;
+    phdrs[3].p_memsz = eh_hdr_size;
+    phdrs[3].p_align = 4;
+
+    struct dl_phdr_info info;
+    memset(&info, 0, sizeof(info));
+    info.dlpi_addr = (ElfAddr)(uintptr_t)s_module_base;
+    info.dlpi_name = "ProjectZ.Switch";
+    info.dlpi_phdr = phdrs;
+    info.dlpi_phnum = 4;
+
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) {
+        fprintf(f, "[shim] dl_iterate_phdr: base=%p, phnum=3\n", s_module_base);
+        fclose(f);
+    }
+
+    return callback(&info, sizeof(info), data);
+}
+
+/* ========================================================================== */
+/*  Signals                                                                   */
+/* ========================================================================== */
+
+__attribute__((weak))
+int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact) {
+    (void)signum; (void)act; (void)oldact;
+    return 0;
+}
+
+int pthread_kill(pthread_t thread, int sig) {
+    (void)thread; (void)sig;
+    return ENOSYS;
+}
+
+int __libc_current_sigrtmin(void) { return 32; }
+int __libc_current_sigrtmax(void) { return 64; }
+
+/* ========================================================================== */
+/*  Memory mapping — NativeAOT GC uses mmap for heap management.             */
+/*                                                                            */
+/*  The GC reserves large regions with PROT_NONE then commits them via       */
+/*  mprotect. We can't emulate that exactly with malloc, so we allocate       */
+/*  committed memory immediately. The GC will still call mprotect/madvise    */
+/*  on sub-ranges — we just no-op those.                                      */
+/*                                                                            */
+/*  Important: MAP_FIXED is deliberately ignored (we can't honour it safely  */
+/*  without a full virtual memory manager).                                   */
+/* ========================================================================== */
+
+#include <switch.h>
+
+/* mmap flags we care about (MAP_ANON / MAP_ANONYMOUS) */
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS 0x20
+#endif
+#ifndef MAP_ANON
+#define MAP_ANON MAP_ANONYMOUS
+#endif
+
+#define GLIBC_MAP_FIXED 0x10
+
+void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
+    if (length == 0) return (void *)(uintptr_t)-1;
+    
+    // CoreCLR GC uses MAP_FIXED to "commit" memory chunks from a previously "reserved" large block.
+    // Since our initial VirtualReserve mmap (without MAP_FIXED) must physically allocate the entire
+    // block via aligned_alloc, the memory at `addr` is ALREADY physically backed and valid!
+    // If we re-allocate here, we DESTROY the GC's contiguous memory pointers!
+    if (flags & GLIBC_MAP_FIXED) {
+        if (!addr) return (void *)(uintptr_t)-1;
+        // The memory is already allocated and zeroed by the large initial VirtualReserve block.
+        // We just return success.
+        return addr;
+    }
+
+    size_t aligned = (length + 0xFFFULL) & ~0xFFFULL;
+    void *p = aligned_alloc(0x1000, aligned);
+    
+    if (!p) { 
+        errno = ENOMEM; return (void *)(uintptr_t)-1; 
+    }
+    
+    // Zero initialize memory to satisfy NativeAOT MAP_ANONYMOUS expectations
+    memset(p, 0, aligned);
+    
+    return p;
+}
+
+void *mmap64(void *addr, size_t length, int prot, int flags, int fd, long long offset) {
+    return mmap(addr, length, prot, flags, fd, (off_t)offset);
+}
+
+int munmap(void *addr, size_t length) {
+    (void)addr; (void)length;
+    /* Do NOT call free() here. The NativeAOT GC calls munmap on sub-ranges of
+       large blocks that were allocated as a single aligned_alloc in mmap().
+       Freeing a sub-pointer corrupts the newlib malloc heap and crashes.
+       Since this is a game (not a long-running server), leaking decommitted
+       memory on shutdown is acceptable. */
+    return 0;
+}
+
+/* PROT_* constants from glibc (NativeAOT uses these) */
+#define GLIBC_PROT_NONE  0x0
+#define GLIBC_PROT_READ  0x1
+#define GLIBC_PROT_WRITE 0x2
+#define GLIBC_PROT_EXEC  0x4
+
+int mprotect(void *addr, size_t len, int prot) {
+    /* Align address down and length up to page boundary */
+    uintptr_t page_addr = (uintptr_t)addr & ~0xFFFULL;
+    size_t page_len = ((uintptr_t)addr + len - page_addr + 0xFFF) & ~0xFFFULL;
+
+    /* Convert glibc PROT_* to Switch Perm_* */
+    u32 nx_perm = 0; /* Perm_None */
+    if (prot & GLIBC_PROT_READ)  nx_perm |= 1; /* Perm_R */
+    if (prot & GLIBC_PROT_WRITE) nx_perm |= 2; /* Perm_W */
+    /* Note: Perm_X (4) is NOT allowed by svcSetMemoryPermission */
+
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) {
+        fprintf(f, "[shim] mprotect(%p, 0x%lx, %d) -> svc page=%p len=0x%lx perm=%u\n",
+                addr, (unsigned long)len, prot,
+                (void*)page_addr, (unsigned long)page_len, nx_perm);
+        fclose(f);
+    }
+
+    /* Try the real svcSetMemoryPermission */
+    Result rc = svcSetMemoryPermission((void*)page_addr, page_len, nx_perm);
+
+    f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) {
+        fprintf(f, "[shim] svcSetMemoryPermission result: 0x%x %s\n",
+                rc, R_SUCCEEDED(rc) ? "OK" : "FAILED");
+        fclose(f);
+    }
+
+    if (R_SUCCEEDED(rc)) return 0;
+
+    /* SVC failed (0xd401 = InvalidMemState). This happens for NRO binary
+       pages which are mapped as CodeMutable type - svcSetMemoryPermission
+       only works on Heap-type memory. However, the NRO loader already maps
+       the .data segment as RW, so the page likely ALREADY has the right
+       permissions. Query the actual memory info to check. */
+    MemoryInfo meminfo;
+    u32 pageinfo;
+    Result qrc = svcQueryMemory(&meminfo, &pageinfo, page_addr);
+
+    f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) {
+        if (R_SUCCEEDED(qrc)) {
+            fprintf(f, "[shim] mprotect svc failed 0x%x, queried page %p: type=%u perm=%u\n",
+                    rc, (void*)page_addr, meminfo.type, meminfo.perm);
+        } else {
+            fprintf(f, "[shim] mprotect svc failed 0x%x, query also failed 0x%x\n", rc, qrc);
+        }
+        fclose(f);
+    }
+
+    /* If the page already has write permission, return success */
+    if (R_SUCCEEDED(qrc) && (meminfo.perm & 2) /* Perm_W */) {
+        return 0; /* Already writable - OK */
+    }
+
+    /* Truly not writable and can't change - return failure */
+    errno = EACCES;
+    return -1;
+}
+
+int madvise(void *addr, size_t length, int advice) {
+    (void)addr; (void)length; (void)advice;
+    return 0;
+}
+
+int posix_madvise(void *addr, size_t length, int advice) {
+    (void)addr; (void)length; (void)advice;
+    return 0;
+}
+
+int mlock(const void *addr, size_t len) { (void)addr; (void)len; return 0; }
+int munlock(const void *addr, size_t len) { (void)addr; (void)len; return 0; }
+
+/* ========================================================================== */
+/*  File I/O - glibc 64-bit file variants                                     */
+/* ========================================================================== */
+
+/* glibc file flag constants */
+#define GLIBC_O_RDONLY    00
+#define GLIBC_O_WRONLY    01
+#define GLIBC_O_RDWR      02
+#define GLIBC_O_CREAT     0100
+#define GLIBC_O_EXCL      0200
+#define GLIBC_O_NOCTTY    0400
+#define GLIBC_O_TRUNC     01000
+#define GLIBC_O_APPEND    02000
+#define GLIBC_O_NONBLOCK  04000
+#define GLIBC_O_SYNC      010000
+#define GLIBC_O_ASYNC     020000
+
+/* Convert POSIX paths to sdmc: paths for libnx filesystem access.
+   Paths starting with /switch/ need sdmc: prefix for libnx devoptab. */
+static const char *_fix_path(const char *path, char *buf, size_t bufsz) {
+    if (!path) return path;
+    /* Already has sdmc: prefix anywhere in the path */
+    if (strstr(path, "sdmc:") != NULL) {
+        /* Extract from sdmc: onwards - handles cases like /switch/zelda-ladxhd/sdmc:/... */
+        const char *sdmc = strstr(path, "sdmc:");
+        if (sdmc != path) {
+            /* sdmc: is embedded - use just the sdmc: part */
+            return sdmc;
+        }
+        return path;
+    }
+    /* Virtual filesystems - return as-is (will fail gracefully) */
+    if (strncmp(path, "/proc", 5) == 0 || strncmp(path, "/sys", 4) == 0 ||
+        strncmp(path, "/dev", 4) == 0) return path;
+    /* Absolute paths -> prepend sdmc: */
+    if (path[0] == '/') {
+        snprintf(buf, bufsz, "sdmc:%s", path);
+        return buf;
+    }
+    /* Relative paths -> prepend sdmc:/switch/zelda-ladxhd/ */
+    snprintf(buf, bufsz, "sdmc:/switch/zelda-ladxhd/%s", path);
+    return buf;
+}
+
+int open64(const char *path, int flags, ...) {
+    char fixbuf[512];
+    const char *fixed = _fix_path(path, fixbuf, sizeof(fixbuf));
+
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) { fprintf(f, "[shim] open64(%s) -> %s\n", path, fixed); fclose(f); }
+
+    if (strncmp(fixed, "/proc", 5) == 0 || strncmp(fixed, "/sys", 4) == 0) {
+        errno = ENOENT; return -1;
+    }
+
+    int newlib_flags = flags & 3;
+    if (flags & GLIBC_O_CREAT)    newlib_flags |= O_CREAT;
+    if (flags & GLIBC_O_EXCL)     newlib_flags |= O_EXCL;
+    if (flags & GLIBC_O_TRUNC)    newlib_flags |= O_TRUNC;
+    if (flags & GLIBC_O_APPEND)   newlib_flags |= O_APPEND;
+    if (flags & GLIBC_O_NONBLOCK) newlib_flags |= O_NONBLOCK;
+    if (flags & GLIBC_O_SYNC)     newlib_flags |= O_SYNC;
+
+    va_list args; va_start(args, flags); int mode = va_arg(args, int); va_end(args);
+    int fd = open(fixed, newlib_flags, mode);
+
+    f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) { fprintf(f, "[shim] open64 returned fd=%d (errno=%d)\n", fd, fd < 0 ? errno : 0); fclose(f); }
+
+    return fd;
+}
+
+FILE *fopen64(const char *path, const char *mode) {
+    char fixbuf[512];
+    const char *fixed = _fix_path(path, fixbuf, sizeof(fixbuf));
+
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) { fprintf(f, "[shim] fopen64(%s) -> %s\n", path, fixed); fclose(f); }
+
+    return fopen(fixed, mode);
+}
+
+long long lseek64(int fd, long long offset, int whence) {
+    return (long long)lseek(fd, (off_t)offset, whence);
+}
+
+int ftruncate64(int fd, long long length) {
+    return ftruncate(fd, (off_t)length);
+}
+
+long long pread64(int fd, void *buf, size_t count, long long offset) {
+    return (long long)pread(fd, buf, count, (off_t)offset);
+}
+
+long long pwrite64(int fd, const void *buf, size_t count, long long offset) {
+    return (long long)pwrite(fd, buf, count, (off_t)offset);
+}
+
+long long preadv64(int fd, const void *iov, int iovcnt, long long offset) {
+    (void)fd; (void)iov; (void)iovcnt; (void)offset;
+    errno = ENOSYS; return -1;
+}
+
+long long pwritev64(int fd, const void *iov, int iovcnt, long long offset) {
+    (void)fd; (void)iov; (void)iovcnt; (void)offset;
+    errno = ENOSYS; return -1;
+}
+
+long long sendfile64(int out_fd, int in_fd, long long *offset, size_t count) {
+    (void)out_fd; (void)in_fd; (void)offset; (void)count;
+    errno = ENOSYS; return -1;
+}
+
+int fallocate64(int fd, int mode, long long offset, long long len) {
+    (void)fd; (void)mode; (void)offset; (void)len;
+    return ENOSYS;
+}
+
+int posix_fadvise64(int fd, long long offset, long long len, int advice) {
+    (void)fd; (void)offset; (void)len; (void)advice;
+    return 0;
+}
+
+/* stat64 variants */
+int stat64(const char *path, struct stat *buf) {
+    char fixbuf[512];
+    const char *fixed = _fix_path(path, fixbuf, sizeof(fixbuf));
+    int rc = stat(fixed, buf);
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) { fprintf(f, "[shim] stat64(%s) -> %d\n", fixed, rc); fclose(f); }
+    return rc;
+}
+
+int fstat64(int fd, struct stat *buf) {
+    return fstat(fd, buf);
+}
+
+int lstat64(const char *path, struct stat *buf) {
+    char fixbuf[512];
+    const char *fixed = _fix_path(path, fixbuf, sizeof(fixbuf));
+    return stat(fixed, buf);
+}
+
+int __xstat64(int ver, const char *path, void *buf) {
+    (void)ver;
+    return stat64(path, (struct stat *)buf);
+}
+
+int __lxstat64(int ver, const char *path, void *buf) {
+    (void)ver;
+    return lstat64(path, (struct stat *)buf);
+}
+
+int __fxstat64(int ver, int fd, void *buf) {
+    (void)ver;
+    return fstat64(fd, (struct stat *)buf);
+}
+
+int chdir(const char *path) {
+    char fixbuf[512];
+    const char *fixed = _fix_path(path, fixbuf, sizeof(fixbuf));
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) { fprintf(f, "[shim] chdir(%s) -> %s\n", path, fixed); fclose(f); }
+    return 0; // faked - Switch has no real cwd concept
+}
+
+char *getcwd(char *buf, size_t size) {
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) { fprintf(f, "[shim] getcwd\n"); fclose(f); }
+
+    /* Return a clean POSIX path. The sdmc:/ prefix is for libnx devoptab
+       but NativeAOT expects standard POSIX paths. */
+    const char *cwd = "/switch/zelda-ladxhd";
+    size_t len = strlen(cwd) + 1;
+    if (!buf) {
+        buf = __real_malloc(size > len ? size : len);
+    } else if (size < len) {
+        errno = ERANGE;
+        return NULL;
+    }
+    if (buf) strcpy(buf, cwd);
+    return buf;
+}
+
+int fstatfs64(int fd, void *buf) {
+    (void)fd;
+    if (buf) memset(buf, 0, 120);
+    return 0;
+}
+
+int statfs64(const char *path, void *buf) {
+    (void)path;
+    if (buf) memset(buf, 0, 120);
+    return 0;
+}
+
+int getrlimit64(int resource, void *rlim) {
+    (void)resource; (void)rlim;
+    return -1;
+}
+
+#include <dirent.h>
+
+struct dirent *readdir64(void *dirp) {
+    return readdir((DIR *)dirp);
+}
+
+int readdir64_r(void *dirp, void *entry, void **result) {
+    (void)dirp; (void)entry;
+    if (result) *result = NULL;
+    return ENOSYS;
+}
+
+/* ========================================================================== */
+/*  String helpers                                                            */
+/* ========================================================================== */
+
+char *__strdup(const char *s) {
+    return strdup(s);
+}
+
+/* realpath - .NET BCL uses this to resolve paths on Linux.
+   Critically, AppContext.BaseDirectory calls realpath("/proc/self/exe")
+   to find the executable path. We return the NRO location on SD card. */
+char *realpath(const char *restrict path, char *restrict resolved_path) {
+    const char *result;
+
+    /* /proc/self/exe -> return the NRO path on SD card */
+    if (path && strcmp(path, "/proc/self/exe") == 0) {
+        result = "/switch/zelda-ladxhd/ProjectZ.Switch.nro";
+    } else {
+        static char fixbuf[512];
+        result = _fix_path(path, fixbuf, sizeof(fixbuf));
+    }
+
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) { fprintf(f, "[shim] realpath(%s) -> %s\n", path ? path : "null", result); fclose(f); }
+
+    if (!resolved_path) {
+        resolved_path = __real_malloc(512);
+        if (!resolved_path) { errno = ENOMEM; return NULL; }
+    }
+    strncpy(resolved_path, result, 511);
+    resolved_path[511] = '\0';
+    return resolved_path;
+}
+
+
+/* ========================================================================== */
+/*  Stdout/Stderr Syscall Intercepts via Linker Wrapper                       */
+/* ========================================================================== */
+
+extern ssize_t __real_write(int fd, const void *buf, size_t count);
+
+ssize_t __wrap_write(int fd, const void *buf, size_t count) {
+    if (fd == 1 || fd == 2) {
+        FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+        if (f) {
+            fprintf(f, "[fd%d] ", fd);
+            fwrite(buf, 1, count, f);
+            if (count > 0 && ((const char*)buf)[count-1] != '\n')
+                fputc('\n', f);
+            fclose(f);
+        }
+        return count;
+    }
+    return __real_write(fd, buf, count);
+}
+
+extern int __real_main(int argc, char **argv);
+
+int __wrap_main(int argc, char **argv) {
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) {
+        fprintf(f, "[boot] calling __real_main\n");
+        fclose(f);
+    }
+
+    FILE *f2 = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f2) { fprintf(f2, "[boot] about to call __real_main at %p\n", (void*)__real_main); fclose(f2); }
+
+    int ret = __real_main(argc, argv);
+
+    f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) {
+        fprintf(f, "[boot] __real_main returned: %d\n", ret);
+        fflush(f);
+        fclose(f);
+    }
+    /* Flush stderr to capture any .NET exception output */
+    if (stderr) fflush(stderr);
+    return ret;
+}
+
+/* ========================================================================== */
+/*  Process/system                                                            */
+/* ========================================================================== */
+
+int execv(const char *path, char *const argv[]) {
+    (void)path; (void)argv;
+    errno = ENOSYS; return -1;
+}
+
+int waitpid(int pid, int *status, int options) {
+    (void)pid; (void)status; (void)options;
+    errno = ECHILD; return -1;
+}
+
+int pipe(int pipefd[2]) {
+    (void)pipefd;
+    errno = ENOSYS; return -1;
+}
+
+int pipe2(int pipefd[2], int flags) {
+    (void)pipefd; (void)flags;
+    errno = ENOSYS; return -1;
+}
+
+int flock(int fd, int operation) {
+    (void)fd; (void)operation;
+    return 0;
+}
+
+unsigned int if_nametoindex(const char *ifname) {
+    (void)ifname;
+    return 0;
+}
+
+int prctl(int option, ...) {
+    (void)option;
+    return 0;
+}
+
+/* ========================================================================== */
+/*  sysconf / sysinfo / uname                                                */
+/* ========================================================================== */
+
+long sysconf(int name) {
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) { fprintf(f, "[shim] sysconf(%d)\n", name); fclose(f); }
+
+    switch (name) {
+        case _SC_PAGESIZE:          return 4096;
+        case 30:                    return 4096; /* glibc _SC_PAGESIZE */
+        case _SC_NPROCESSORS_ONLN:  return 4;
+        case 84:                    return 4;    /* glibc _SC_NPROCESSORS_ONLN */
+        case _SC_NPROCESSORS_CONF:  return 4;
+        case 83:                    return 4;    /* glibc _SC_NPROCESSORS_CONF */
+        case 85:                    return 65536;/* glibc _SC_PHYS_PAGES (fake 256MB RAM) */
+        case 86:                    return 65536;/* glibc _SC_AVPHYS_PAGES (fake 256MB avail) */
+        case 11:                    return 65536;/* newlib _SC_PHYS_PAGES (fake 256MB RAM) */
+        default:                    return -1;
+    }
+}
+
+int sysinfo(void *info) {
+    _trace("sysinfo");
+    if (info) memset(info, 0, 128);
+    return 0;
+}
+
+int uname(void *buf) {
+    _trace("uname");
+    if (buf) {
+        memset(buf, 0, 390);
+        /* Report as Linux so .NET and MonoGame use Linux code paths */
+        memcpy(buf, "Linux", 5);                    /* sysname */
+        memcpy((char *)buf + 65, "switch", 6);      /* nodename */
+        memcpy((char *)buf + 130, "5.0.0", 5);      /* release */
+        memcpy((char *)buf + 195, "aarch64", 7);    /* machine (at offset 260 on 64-bit) */
+        memcpy((char *)buf + 260, "aarch64", 7);    /* machine (alt offset) */
+    }
+    return 0;
+}
+
+/* ARM64 auxiliary vector types the NativeAOT runtime queries */
+#define AT_HWCAP  16
+#define AT_HWCAP2 26
+#define AT_PAGESZ 6
+
+/* ARM64 HWCAP bits for Cortex-A57 (Switch Tegra X1) */
+#define HWCAP_FP       (1 << 0)
+#define HWCAP_ASIMD    (1 << 1)   /* NEON */
+#define HWCAP_AES      (1 << 3)
+#define HWCAP_PMULL    (1 << 4)
+#define HWCAP_SHA1     (1 << 5)
+#define HWCAP_SHA2     (1 << 6)
+#define HWCAP_CRC32    (1 << 7)
+#define HWCAP_ATOMICS  (1 << 8)
+
+long getauxval(unsigned long type) {
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) { fprintf(f, "[shim] getauxval(%lu)\n", type); fclose(f); }
+
+    switch (type) {
+        case AT_HWCAP:
+            /* Cortex-A57 supports FP, NEON, AES, SHA1, SHA2, CRC32 */
+            return HWCAP_FP | HWCAP_ASIMD | HWCAP_AES | HWCAP_PMULL |
+                   HWCAP_SHA1 | HWCAP_SHA2 | HWCAP_CRC32;
+        case AT_HWCAP2:
+            return 0;
+        case AT_PAGESZ:
+            return 4096;
+        default:
+            return 0;
+    }
+}
+
+int getrusage(int who, void *usage) {
+    _trace("getrusage");
+    if (usage) memset(usage, 0, 144);
+    return 0;
+}
+
+int getdomainname(char *name, size_t len) {
+    if (name && len > 0) name[0] = '\0';
+    return 0;
+}
+
+/* ========================================================================== */
+/*  Epoll                                                                     */
+/* ========================================================================== */
+
+int epoll_create1(int flags) {
+    (void)flags;
+    errno = ENOSYS; return -1;
+}
+
+int epoll_ctl(int epfd, int op, int fd, void *event) {
+    (void)epfd; (void)op; (void)fd; (void)event;
+    errno = ENOSYS; return -1;
+}
+
+int epoll_wait(int epfd, void *events, int maxevents, int timeout) {
+    (void)epfd; (void)events; (void)maxevents; (void)timeout;
+    errno = ENOSYS; return -1;
+}
+
+/* ========================================================================== */
+/*  Clock                                                                     */
+/* ========================================================================== */
+
+int clock_nanosleep(int clock_id, int flags, const struct timespec *request,
+                    struct timespec *remain) {
+    _trace("clock_nanosleep");
+    (void)clock_id; (void)flags;
+    return nanosleep(request, remain);
+}
+
+/* ========================================================================== */
+/*  Thread naming                                                             */
+/* ========================================================================== */
+
+int pthread_setname_np(pthread_t thread, const char *name) {
+    (void)thread; (void)name;
+    return 0;
+}
+
+int pthread_getattr_np(pthread_t thread, void *attr) {
+    (void)thread; (void)attr;
+    return ENOSYS;
+}
+
+/* ========================================================================== */
+/*  Pthread Wrappers for TLS                                                  */
+/* ========================================================================== */
+
+extern int __real_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+                                 void *(*start_routine) (void *), void *arg);
+
+typedef struct {
+    void *(*start_routine)(void *);
+    void *arg;
+    char *tls_block;
+} PthreadThunkArg;
+
+static void *_pthread_thunk(void *arg) {
+    PthreadThunkArg *thunk_arg = (PthreadThunkArg *)arg;
+    void *(*real_start)(void *) = thunk_arg->start_routine;
+    void *real_arg = thunk_arg->arg;
+    char *tls = thunk_arg->tls_block;
+    free(thunk_arg);
+
+    /* Set up TLS for this new thread */
+    setup_aot_tls(tls);
+
+    return real_start(real_arg);
+}
+
+int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+                          void *(*start_routine) (void *), void *arg) {
+    PthreadThunkArg *thunk_arg = __real_malloc(sizeof(PthreadThunkArg));
+    if (!thunk_arg) return ENOMEM;
+
+    /* Allocate a TLS block for the new thread */
+    char *tls = (char *)aligned_alloc(4096, AOT_TLS_SIZE);
+    if (!tls) { free(thunk_arg); return ENOMEM; }
+    memset(tls, 0, AOT_TLS_SIZE);
+
+    thunk_arg->start_routine = start_routine;
+    thunk_arg->arg = arg;
+    thunk_arg->tls_block = tls;
+    return __real_pthread_create(thread, attr, _pthread_thunk, thunk_arg);
+}
+
+/* ========================================================================== */
+/*  Scheduler                                                                 */
+/* ========================================================================== */
+
+int sched_getaffinity(int pid, size_t cpusetsize, void *mask) {
+    (void)pid;
+    if (mask) memset(mask, 0xFF, cpusetsize);
+    return 0;
+}
+
+int __sched_cpucount(size_t setsize, const void *set) {
+    (void)setsize; (void)set;
+    return 4;
+}
+
+/* ========================================================================== */
+/*  Terminal                                                                  */
+/* ========================================================================== */
+
+int tcgetattr(int fd, void *termios_p) {
+    (void)fd; (void)termios_p;
+    errno = ENOTTY; return -1;
+}
+
+int tcsetattr(int fd, int optional_actions, const void *termios_p) {
+    (void)fd; (void)optional_actions; (void)termios_p;
+    errno = ENOTTY; return -1;
+}
+
+/* ========================================================================== */
+/*  User/group                                                                */
+/* ========================================================================== */
+
+uid_t geteuid(void) { return 0; }
+gid_t getegid(void) { return 0; }
+
+int getgroups(int size, gid_t *list) {
+    (void)size; (void)list;
+    return 0;
+}
+
+int getpwuid_r(uid_t uid, void *pwd, char *buf, size_t buflen, void **result) {
+    (void)uid; (void)pwd; (void)buf; (void)buflen;
+    if (result) *result = NULL;
+    return ENOENT;
+}
+
+/* ========================================================================== */
+/*  OpenGL ES compatibility - MonoGame DesktopGL expects desktop GL           */
+/*  extensions that don't exist in GLES. Wrap glGetString to inject them.     */
+/* ========================================================================== */
+
+/* The real glGetString from Mesa GLES */
+extern const unsigned char *glGetString(unsigned int name);
+
+static const char *s_patched_extensions = NULL;
+
+const unsigned char *__wrap_glGetString(unsigned int name) {
+    const unsigned char *result = glGetString(name);
+
+    /* GL_EXTENSIONS = 0x1F03 */
+    if (name == 0x1F03 && result) {
+        if (!s_patched_extensions) {
+            /* Append desktop GL extension names that MonoGame checks for.
+               In GLES 2.0/3.0, framebuffer objects are core functionality,
+               so the functions exist - MonoGame just needs to see the names. */
+            const char *real_ext = (const char *)result;
+            size_t len = strlen(real_ext);
+            const char *extra = " GL_ARB_framebuffer_object GL_EXT_framebuffer_object"
+                                " GL_ARB_texture_multisample"
+                                " GL_ARB_depth_texture GL_ARB_texture_float"
+                                " GL_ARB_half_float_pixel GL_ARB_half_float_vertex";
+            char *buf = __real_malloc(len + strlen(extra) + 2);
+            if (buf) {
+                strcpy(buf, real_ext);
+                strcat(buf, extra);
+                s_patched_extensions = buf;
+            }
+        }
+        if (s_patched_extensions)
+            return (const unsigned char *)s_patched_extensions;
+    }
+
+    return result;
+}
+
+/* Wrap SDL_GL_GetProcAddress to intercept GL function lookups */
+extern void *SDL_GL_GetProcAddress(const char *proc);
+
+void *__wrap_SDL_GL_GetProcAddress(const char *proc) {
+    /* Intercept glGetString to return our patched version */
+    if (proc && strcmp(proc, "glGetString") == 0)
+        return (void *)&__wrap_glGetString;
+
+    return SDL_GL_GetProcAddress(proc);
+}
+
+/* ========================================================================== */
+/*  Networking stubs                                                          */
+/* ========================================================================== */
+
+int getaddrinfo(const char *n, const char *s, const void *h, void **r) {
+    (void)n; (void)s; (void)h; (void)r; return -1;
+}
+void freeaddrinfo(void *r) { (void)r; }
+const char *gai_strerror(int e) { (void)e; return "no network"; }
+int getnameinfo(const void *a, unsigned int b, char *c, unsigned int d,
+                char *e, unsigned int f, int g) {
+    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g; return -1;
+}
+int getifaddrs(void **ifap) { (void)ifap; return -1; }
+void freeifaddrs(void *ifa) { (void)ifa; }
+
+/* ========================================================================== */
+/*  syscall                                                                   */
+/* ========================================================================== */
+
+long syscall(long number, ...) {
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) { fprintf(f, "[shim] syscall(%ld)\n", number); fclose(f); }
+
+    // sys_sysinfo (179) - CoreCLR queries this for RAM size!
+    if (number == 179) {
+        va_list args;
+        va_start(args, number);
+        void *info = va_arg(args, void*);
+        va_end(args);
+
+        if (info) {
+            memset(info, 0, 128); // Size of sysinfo on 64-bit is 112 bytes
+            unsigned long *ptr = (unsigned long *)info;
+            ptr[0] = 1000;                // uptime
+            ptr[4] = 262144;              // totalram (1GB in 4KB pages if mem_unit=4096)
+            ptr[5] = 262144;              // freeram
+            // On aarch64, mem_unit is at offset 12*8 = 96
+            unsigned int *uptr = (unsigned int *)((char*)info + 96);
+            *uptr = 4096;                 // mem_unit = 4096
+            
+            f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+            if (f) { fprintf(f, "[shim] syscall(179) populated\n"); fclose(f); }
+        }
+        return 0;
+    }
+
+    errno = ENOSYS;
+    return -1;
+}
+
+/* ========================================================================== */
+/*  OpenSSL/Crypto stubs                                                      */
+/* ========================================================================== */
+
+int CryptoNative_OpenSslAvailable(void) { return 0; }
+long CryptoNative_OpenSslVersionNumber(void) { return 0; }
+int CryptoNative_EnsureOpenSslInitialized(void) { return 1; }
+int CryptoNative_EvpCipherFinalEx(void *a, void *b, int *c) { (void)a;(void)b;(void)c; return 0; }
+
+#undef sigemptyset
+int sigemptyset(sigset_t *set) {
+    if (set) memset(set, 0, sizeof(sigset_t));
+    return 0;
+}
+
+int futimens(int fd, const struct timespec times[2]) {
+    (void)fd; (void)times;
+    return 0;
+}

@@ -207,6 +207,17 @@ namespace ProjectZ
             }
         #endif
 
+        #if SWITCH
+            // Switch is always fullscreen: 1920x1080 docked, 1280x720 handheld.
+            var switchDisplayMode = GraphicsAdapter.DefaultAdapter.CurrentDisplayMode;
+            if (switchDisplayMode.Width > 0 && switchDisplayMode.Height > 0)
+            {
+                Graphics.PreferredBackBufferWidth = switchDisplayMode.Width;
+                Graphics.PreferredBackBufferHeight = switchDisplayMode.Height;
+            }
+            Graphics.IsFullScreen = true;
+        #endif
+
             Graphics.ApplyChanges();
 
             // Allow the user to resize the window.
@@ -214,7 +225,7 @@ namespace ProjectZ
             Window.ClientSizeChanged += (_, __) => OnResize();
             Window.AllowAltF4 = true;
 
-        #if !ANDROID
+        #if !ANDROID && !SWITCH
             Window.KeyDown += OnWindowKeyDown;
         #endif
 

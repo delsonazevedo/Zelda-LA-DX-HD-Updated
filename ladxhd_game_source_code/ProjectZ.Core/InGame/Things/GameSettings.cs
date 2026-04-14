@@ -62,7 +62,11 @@
 
         // Control Settings
         public static float   DeadZone        =  0.10f;
+    #if SWITCH
+        public static string  Controller      =  "Nintendo";
+    #else
         public static string  Controller      =  "XBox";
+    #endif
         public static bool    TriggersScale   =  false;
         public static bool    SixButtons      =  false;
         public static bool    SwapButtons     =  false;
@@ -169,7 +173,11 @@
 
             // Control Settings
             DeadZone        =  0.10f;
+        #if SWITCH
+            Controller      =  "Nintendo";
+        #else
             Controller      =  "XBox";
+        #endif
             TriggersScale   =  false;
             SixButtons      =  false;
             SwapButtons     =  false;

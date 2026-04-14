@@ -15,6 +15,18 @@
     <DefineConstants>$(DefineConstants);ANDROID</DefineConstants>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(TargetOS)' == 'switch'">
+    <DefineConstants>$(DefineConstants);SWITCH;DESKTOPGL</DefineConstants>
+  </PropertyGroup>
+
+  <!-- When building for Switch via ProjectZ.Switch, the RuntimeIdentifier
+       is linux-arm64 but TargetOS resolves as 'linux'. Detect the Switch
+       build by checking if the calling project set SwitchBuild=true via
+       the project reference, or by checking a custom environment variable. -->
+  <PropertyGroup Condition="'$(SWITCH_BUILD)' == '1'">
+    <DefineConstants>$(DefineConstants);SWITCH</DefineConstants>
+  </PropertyGroup>
+
   <Target Name="DebugPlatformConstants" BeforeTargets="BeforeBuild">
     <Message Importance="High" Text="Project Name: $(MSBuildProjectName), Target Framework: $(TargetFramework), Runtime ID: $(RuntimeIdentifier), Target OS: $(TargetOS), Constants: $(DefineConstants)" />
   </Target>
