@@ -168,8 +168,13 @@ namespace ProjectZ
             ModFile.Parse(modFile, this);
 
             // Use max game scale set by lahdmod file or default value set above.
+        #if SWITCH
+            // Limit scale on Switch to avoid over-zooming on 720p/1080p.
+            MaxGameScale = 5;
+        #else
             MaxGameScale = max_game_scale;
-            GameSettings.GameScale = max_game_scale + 1;
+        #endif
+            GameSettings.GameScale = MaxGameScale + 1;
 
             // Enable editor via lahdmod file or through the command line option.
             EditorMode = editorMode || editor_mode;
@@ -208,12 +213,18 @@ namespace ProjectZ
         #endif
 
         #if SWITCH
-            // Switch is always fullscreen: 1920x1080 docked, 1280x720 handheld.
+            // Switch: 1280x720 handheld, 1920x1080 docked.
+            // Use the display mode if available, otherwise default to 1280x720.
             var switchDisplayMode = GraphicsAdapter.DefaultAdapter.CurrentDisplayMode;
-            if (switchDisplayMode.Width > 0 && switchDisplayMode.Height > 0)
+            if (switchDisplayMode.Width >= 1280 && switchDisplayMode.Height >= 720)
             {
                 Graphics.PreferredBackBufferWidth = switchDisplayMode.Width;
                 Graphics.PreferredBackBufferHeight = switchDisplayMode.Height;
+            }
+            else
+            {
+                Graphics.PreferredBackBufferWidth = 1280;
+                Graphics.PreferredBackBufferHeight = 720;
             }
             Graphics.IsFullScreen = true;
         #endif
@@ -337,7 +348,16 @@ namespace ProjectZ
             // Load the Intro Screen and its resources.
             AudioManager.UpdateSoundEffects();
             Resources.LoadIntro(Graphics.GraphicsDevice, Content);
+        #if SWITCH
+            // Wrap in try/catch since missing textures cause null deref on Switch
+            try {
+        #endif
             ScreenManager.LoadIntro(Content);
+        #if SWITCH
+            } catch (System.Exception ex) {
+                System.IO.File.WriteAllText("sdmc:/switch/zelda-ladxhd/loadcontent_error.txt", ex.ToString());
+            }
+        #endif
 
             // Start loading the resources that are needed after the intro.
             ThreadPool.QueueUserWorkItem(LoadContentThreaded);
@@ -390,7 +410,7 @@ namespace ProjectZ
             {
                 _startDelayElapsed += gameTime.ElapsedGameTime.TotalSeconds;
 
-            #if ANDROID
+            #if ANDROID || SWITCH
                 if (GraphicsDevice != null)
                 {
                     var pp = GraphicsDevice.PresentationParameters;
@@ -446,8 +466,8 @@ namespace ProjectZ
                 WindowHeightEnd = 0;
             }
 
-        #if ANDROID
-            // On Android use PP as the source of truth, not ClientBounds
+        #if ANDROID || SWITCH
+            // On Android/Switch use PP as the source of truth, not ClientBounds
             if (GraphicsDevice != null)
             {
                 var pp = GraphicsDevice.PresentationParameters;
@@ -567,6 +587,22 @@ namespace ProjectZ
             {
                 GraphicsDevice.Clear(Color.Black);
                 return;
+            }
+            if (!_firstFrameDrawn)
+            {
+            #if SWITCH
+                try {
+                    var pp = GraphicsDevice.PresentationParameters;
+                    System.IO.File.WriteAllText("sdmc:/switch/zelda-ladxhd/debug_resolution.txt",
+                        $"BackBuffer: {pp.BackBufferWidth}x{pp.BackBufferHeight}\n" +
+                        $"Window.ClientBounds: {Window.ClientBounds.Width}x{Window.ClientBounds.Height}\n" +
+                        $"WindowWidth/Height: {WindowWidth}x{WindowHeight}\n" +
+                        $"RenderWidth/Height: {RenderWidth}x{RenderHeight}\n" +
+                        $"GameScale: {GameSettings.GameScale}\n" +
+                        $"MaxGameScale: {MaxGameScale}\n" +
+                        $"Viewport: {GraphicsDevice.Viewport.Width}x{GraphicsDevice.Viewport.Height}\n");
+                } catch { }
+            #endif
             }
             _firstFrameDrawn = true;
 

@@ -88,6 +88,9 @@ static void _atexit_handler(void) {
     if (f) { fprintf(f, "[shim] atexit handler - process terminating\n"); fflush(f); fclose(f); }
 }
 
+/* Flag to reduce logging after boot completes (set after first game frame) */
+static int s_boot_complete = 0;
+
 __attribute__((constructor(101)))
 static void _early_log_init(void) {
     /* Set up TLS for the main thread */
@@ -349,7 +352,7 @@ void *dlsym(void *handle, const char *symbol) {
        These are our own shim functions defined later in this file. */
     extern int uname(void *);
     extern char *dlerror(void);
-    extern int stat64(const char *, struct stat *);
+    extern int stat64(const char *, void *);
     extern int open64(const char *, int, ...);
     extern FILE *fopen64(const char *, const char *);
     extern const unsigned char *__wrap_glGetString(unsigned int name);
@@ -361,6 +364,10 @@ void *dlsym(void *handle, const char *symbol) {
     extern void *__wrap_SDL_GL_GetProcAddress(const char *proc);
     if (strcmp(symbol, "SDL_GL_GetProcAddress") == 0)
         return (void *)(uintptr_t)&__wrap_SDL_GL_GetProcAddress;
+    /* Return our wrapped SDL_PollEvent that injects controller events */
+    extern int __wrap_SDL_PollEvent(void *event);
+    if (strcmp(symbol, "SDL_PollEvent") == 0)
+        return (void *)(uintptr_t)&__wrap_SDL_PollEvent;
 
     #define SYS_SYM(name) if (strcmp(symbol, #name) == 0) return (void *)(uintptr_t)&name
     SYS_SYM(dlopen);
@@ -587,22 +594,26 @@ int mprotect(void *addr, size_t len, int prot) {
     if (prot & GLIBC_PROT_WRITE) nx_perm |= 2; /* Perm_W */
     /* Note: Perm_X (4) is NOT allowed by svcSetMemoryPermission */
 
-    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
-    if (f) {
-        fprintf(f, "[shim] mprotect(%p, 0x%lx, %d) -> svc page=%p len=0x%lx perm=%u\n",
-                addr, (unsigned long)len, prot,
-                (void*)page_addr, (unsigned long)page_len, nx_perm);
-        fclose(f);
+    if (!s_boot_complete) {
+        FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+        if (f) {
+            fprintf(f, "[shim] mprotect(%p, 0x%lx, %d) -> svc page=%p len=0x%lx perm=%u\n",
+                    addr, (unsigned long)len, prot,
+                    (void*)page_addr, (unsigned long)page_len, nx_perm);
+            fclose(f);
+        }
     }
 
     /* Try the real svcSetMemoryPermission */
     Result rc = svcSetMemoryPermission((void*)page_addr, page_len, nx_perm);
 
-    f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
-    if (f) {
-        fprintf(f, "[shim] svcSetMemoryPermission result: 0x%x %s\n",
-                rc, R_SUCCEEDED(rc) ? "OK" : "FAILED");
-        fclose(f);
+    if (!s_boot_complete) {
+        FILE *f4 = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+        if (f4) {
+            fprintf(f4, "[shim] svcSetMemoryPermission result: 0x%x %s\n",
+                    rc, R_SUCCEEDED(rc) ? "OK" : "FAILED");
+            fclose(f4);
+        }
     }
 
     if (R_SUCCEEDED(rc)) return 0;
@@ -616,15 +627,17 @@ int mprotect(void *addr, size_t len, int prot) {
     u32 pageinfo;
     Result qrc = svcQueryMemory(&meminfo, &pageinfo, page_addr);
 
-    f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
-    if (f) {
-        if (R_SUCCEEDED(qrc)) {
-            fprintf(f, "[shim] mprotect svc failed 0x%x, queried page %p: type=%u perm=%u\n",
-                    rc, (void*)page_addr, meminfo.type, meminfo.perm);
-        } else {
-            fprintf(f, "[shim] mprotect svc failed 0x%x, query also failed 0x%x\n", rc, qrc);
+    if (!s_boot_complete) {
+        FILE *f2 = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+        if (f2) {
+            if (R_SUCCEEDED(qrc)) {
+                fprintf(f2, "[shim] mprotect svc failed 0x%x, queried page %p: type=%u perm=%u\n",
+                        rc, (void*)page_addr, meminfo.type, meminfo.perm);
+            } else {
+                fprintf(f2, "[shim] mprotect svc failed 0x%x, query also failed 0x%x\n", rc, qrc);
+            }
+            fclose(f2);
         }
-        fclose(f);
     }
 
     /* If the page already has write permission, return success */
@@ -698,8 +711,10 @@ int open64(const char *path, int flags, ...) {
     char fixbuf[512];
     const char *fixed = _fix_path(path, fixbuf, sizeof(fixbuf));
 
-    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
-    if (f) { fprintf(f, "[shim] open64(%s) -> %s\n", path, fixed); fclose(f); }
+    if (!s_boot_complete) {
+        FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+        if (f) { fprintf(f, "[shim] open64(%s) -> %s\n", path, fixed); fclose(f); }
+    }
 
     if (strncmp(fixed, "/proc", 5) == 0 || strncmp(fixed, "/sys", 4) == 0) {
         errno = ENOENT; return -1;
@@ -716,8 +731,10 @@ int open64(const char *path, int flags, ...) {
     va_list args; va_start(args, flags); int mode = va_arg(args, int); va_end(args);
     int fd = open(fixed, newlib_flags, mode);
 
-    f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
-    if (f) { fprintf(f, "[shim] open64 returned fd=%d (errno=%d)\n", fd, fd < 0 ? errno : 0); fclose(f); }
+    if (!s_boot_complete) {
+        FILE *f3 = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+        if (f3) { fprintf(f3, "[shim] open64 returned fd=%d (errno=%d)\n", fd, fd < 0 ? errno : 0); fclose(f3); }
+    }
 
     return fd;
 }
@@ -773,39 +790,95 @@ int posix_fadvise64(int fd, long long offset, long long len, int advice) {
     return 0;
 }
 
-/* stat64 variants */
-int stat64(const char *path, struct stat *buf) {
+/* ========================================================================== */
+/*  stat conversion: newlib struct stat -> glibc struct stat                   */
+/*                                                                            */
+/*  NativeAOT (linux-arm64) expects glibc's struct stat layout (128 bytes).   */
+/*  Newlib uses a completely different layout (104 bytes).                     */
+/*  We must convert between the two formats.                                  */
+/* ========================================================================== */
+
+/* glibc aarch64 struct stat layout */
+struct glibc_stat {
+    unsigned long  st_dev;       /* 0 */
+    unsigned long  st_ino;       /* 8 */
+    unsigned int   st_mode;      /* 16 */
+    unsigned int   st_nlink;     /* 20 */
+    unsigned int   st_uid;       /* 24 */
+    unsigned int   st_gid;       /* 28 */
+    unsigned long  st_rdev;      /* 32 */
+    unsigned long  __pad1;       /* 40 */
+    long           st_size;      /* 48 */
+    int            st_blksize;   /* 56 */
+    int            __pad2;       /* 60 */
+    long           st_blocks;    /* 64 */
+    long           st_atime_sec; /* 72 */
+    long           st_atime_nsec;/* 80 */
+    long           st_mtime_sec; /* 88 */
+    long           st_mtime_nsec;/* 96 */
+    long           st_ctime_sec; /* 104 */
+    long           st_ctime_nsec;/* 112 */
+    int            _reserved[2]; /* 120 */
+}; /* 128 bytes total */
+
+static void newlib_to_glibc_stat(const struct stat *src, struct glibc_stat *dst) {
+    memset(dst, 0, sizeof(*dst));
+    dst->st_dev     = src->st_dev;
+    dst->st_ino     = src->st_ino;
+    dst->st_mode    = src->st_mode;
+    dst->st_nlink   = src->st_nlink;
+    dst->st_uid     = src->st_uid;
+    dst->st_gid     = src->st_gid;
+    dst->st_rdev    = src->st_rdev;
+    dst->st_size    = src->st_size;
+    dst->st_blksize = src->st_blksize;
+    dst->st_blocks  = src->st_blocks;
+    dst->st_atime_sec = src->st_atime;
+    dst->st_mtime_sec = src->st_mtime;
+    dst->st_ctime_sec = src->st_ctime;
+}
+
+int stat64(const char *path, void *buf) {
     char fixbuf[512];
     const char *fixed = _fix_path(path, fixbuf, sizeof(fixbuf));
-    int rc = stat(fixed, buf);
-    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
-    if (f) { fprintf(f, "[shim] stat64(%s) -> %d\n", fixed, rc); fclose(f); }
+    struct stat newlib_buf;
+    int rc = stat(fixed, &newlib_buf);
+    if (rc == 0 && buf)
+        newlib_to_glibc_stat(&newlib_buf, (struct glibc_stat *)buf);
     return rc;
 }
 
-int fstat64(int fd, struct stat *buf) {
-    return fstat(fd, buf);
+int fstat64(int fd, void *buf) {
+    struct stat newlib_buf;
+    int rc = fstat(fd, &newlib_buf);
+    if (rc == 0 && buf)
+        newlib_to_glibc_stat(&newlib_buf, (struct glibc_stat *)buf);
+    return rc;
 }
 
-int lstat64(const char *path, struct stat *buf) {
+int lstat64(const char *path, void *buf) {
     char fixbuf[512];
     const char *fixed = _fix_path(path, fixbuf, sizeof(fixbuf));
-    return stat(fixed, buf);
+    struct stat newlib_buf;
+    int rc = stat(fixed, &newlib_buf);  /* no lstat on Switch */
+    if (rc == 0 && buf)
+        newlib_to_glibc_stat(&newlib_buf, (struct glibc_stat *)buf);
+    return rc;
 }
 
 int __xstat64(int ver, const char *path, void *buf) {
     (void)ver;
-    return stat64(path, (struct stat *)buf);
+    return stat64(path, buf);
 }
 
 int __lxstat64(int ver, const char *path, void *buf) {
     (void)ver;
-    return lstat64(path, (struct stat *)buf);
+    return lstat64(path, buf);
 }
 
 int __fxstat64(int ver, int fd, void *buf) {
     (void)ver;
-    return fstat64(fd, (struct stat *)buf);
+    return fstat64(fd, buf);
 }
 
 int chdir(const char *path) {
@@ -853,14 +926,60 @@ int getrlimit64(int resource, void *rlim) {
 
 #include <dirent.h>
 
-struct dirent *readdir64(void *dirp) {
-    return readdir((DIR *)dirp);
+/* opendir needs path fixing too - NativeAOT uses it for Directory.Enumerate */
+extern DIR *__real_opendir(const char *name);
+DIR *__wrap_opendir(const char *name) {
+    char fixbuf[512];
+    const char *fixed = _fix_path(name, fixbuf, sizeof(fixbuf));
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) { fprintf(f, "[shim] opendir(%s) -> %s\n", name, fixed); fclose(f); }
+    return __real_opendir(fixed);
+}
+
+/* glibc struct dirent64 layout for readdir64/readdir64_r */
+struct glibc_dirent64 {
+    unsigned long  d_ino;       /* 0 */
+    long           d_off;       /* 8 */
+    unsigned short d_reclen;    /* 16 */
+    unsigned char  d_type;      /* 18 */
+    char           d_name[256]; /* 19 */
+}; /* ~280 bytes */
+
+static void newlib_to_glibc_dirent(const struct dirent *src, struct glibc_dirent64 *dst) {
+    /* Don't memset the entire struct - just set the fields we need.
+       The caller's buffer may have a stack canary right after it. */
+    dst->d_ino = src->d_ino;
+    dst->d_off = 0;
+    dst->d_reclen = 280; /* sizeof struct glibc_dirent64 */
+    dst->d_type = src->d_type;
+    /* Copy name carefully - only the exact length needed */
+    size_t namelen = strlen(src->d_name);
+    if (namelen > 255) namelen = 255;
+    memcpy(dst->d_name, src->d_name, namelen);
+    dst->d_name[namelen] = '\0';
+}
+
+/* Static buffer for readdir64 (not thread-safe but sufficient for game use) */
+static struct glibc_dirent64 s_dirent64_buf;
+
+struct glibc_dirent64 *readdir64(void *dirp) {
+    struct dirent *entry = readdir((DIR *)dirp);
+    if (!entry) return NULL;
+    newlib_to_glibc_dirent(entry, &s_dirent64_buf);
+    return &s_dirent64_buf;
 }
 
 int readdir64_r(void *dirp, void *entry, void **result) {
-    (void)dirp; (void)entry;
+    /* Use readdir (simpler and safer than readdir_r which is deprecated).
+       .NET only has one thread per directory enumeration, so this is safe. */
+    struct dirent *newlib_result = readdir((DIR *)dirp);
+    if (newlib_result != NULL) {
+        newlib_to_glibc_dirent(newlib_result, (struct glibc_dirent64 *)entry);
+        if (result) *result = entry;
+        return 0;
+    }
     if (result) *result = NULL;
-    return ENOSYS;
+    return 0; /* end of directory (not an error) */
 }
 
 /* ========================================================================== */
@@ -930,6 +1049,8 @@ int __wrap_main(int argc, char **argv) {
 
     FILE *f2 = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
     if (f2) { fprintf(f2, "[boot] about to call __real_main at %p\n", (void*)__real_main); fclose(f2); }
+
+    s_boot_complete = 1;
 
     int ret = __real_main(argc, argv);
 
@@ -1005,9 +1126,19 @@ long sysconf(int name) {
     }
 }
 
+/* glibc struct sysinfo on aarch64 is 112 bytes */
 int sysinfo(void *info) {
     _trace("sysinfo");
-    if (info) memset(info, 0, 128);
+    if (info) {
+        memset(info, 0, 112);
+        unsigned long *p = (unsigned long *)info;
+        p[0] = 1000;       /* uptime */
+        p[4] = 268435456;  /* totalram (256MB) */
+        p[5] = 268435456;  /* freeram */
+        /* mem_unit at offset 104 (on aarch64) */
+        unsigned int *u = (unsigned int *)((char *)info + 104);
+        *u = 1;            /* mem_unit = 1 byte */
+    }
     return 0;
 }
 
@@ -1060,7 +1191,8 @@ long getauxval(unsigned long type) {
 
 int getrusage(int who, void *usage) {
     _trace("getrusage");
-    if (usage) memset(usage, 0, 144);
+    /* glibc struct rusage on aarch64 = 128 bytes (two struct timeval + 14 longs) */
+    if (usage) memset(usage, 0, 128);
     return 0;
 }
 
@@ -1208,12 +1340,12 @@ int getpwuid_r(uid_t uid, void *pwd, char *buf, size_t buflen, void **result) {
 /* ========================================================================== */
 
 /* The real glGetString from Mesa GLES */
-extern const unsigned char *glGetString(unsigned int name);
+extern const unsigned char *__real_glGetString(unsigned int name);
 
 static const char *s_patched_extensions = NULL;
 
 const unsigned char *__wrap_glGetString(unsigned int name) {
-    const unsigned char *result = glGetString(name);
+    const unsigned char *result = __real_glGetString(name);
 
     /* GL_EXTENSIONS = 0x1F03 */
     if (name == 0x1F03 && result) {
@@ -1241,15 +1373,173 @@ const unsigned char *__wrap_glGetString(unsigned int name) {
     return result;
 }
 
+/* ========================================================================== */
+/*  SDL_PollEvent wrapper - inject controller events on Switch                */
+/* ========================================================================== */
+
+/* SDL event type constants */
+#define SDL_CONTROLLERDEVICEADDED 0x653
+
+/* Minimal SDL_Event structure (we only need type + cdevice.which) */
+typedef struct {
+    unsigned int type;
+    unsigned int timestamp;
+    int which;         /* joystick device index for ADDED event */
+    char padding[52];  /* rest of SDL_Event union (total 56 bytes for SDL2) */
+} SwitchSDLEvent;
+
+extern int __real_SDL_PollEvent(void *event);
+static int s_controllers_injected = 0;
+
+/* Global gamepad state readable from C# via P/Invoke */
+static void *s_controllers[8] = {0};
+static int s_num_controllers = 0;
+
+/* Exported: get gamepad button state. Returns bitmask of pressed buttons.
+   Called from C# InputHandler via P/Invoke. */
+unsigned int SwitchGetGamepadButtons(int index) {
+    if (index < 0 || index >= s_num_controllers || !s_controllers[index])
+        return 0;
+
+    extern unsigned char SDL_GameControllerGetButton(void *gc, int button);
+    void *gc = s_controllers[index];
+
+    unsigned int buttons = 0;
+    /* SDL_CONTROLLER_BUTTON mapping to game CButtons:
+       A=0, B=1, X=2, Y=3, Back=4, Guide=5, Start=6,
+       LeftStick=7, RightStick=8, LeftShoulder=9, RightShoulder=10,
+       DpadUp=11, DpadDown=12, DpadLeft=13, DpadRight=14 */
+    if (SDL_GameControllerGetButton(gc, 0))  buttons |= 0x0001; /* A */
+    if (SDL_GameControllerGetButton(gc, 1))  buttons |= 0x0002; /* B */
+    if (SDL_GameControllerGetButton(gc, 2))  buttons |= 0x0004; /* X */
+    if (SDL_GameControllerGetButton(gc, 3))  buttons |= 0x0008; /* Y */
+    if (SDL_GameControllerGetButton(gc, 4))  buttons |= 0x0010; /* Select/Back */
+    if (SDL_GameControllerGetButton(gc, 6))  buttons |= 0x0020; /* Start */
+    if (SDL_GameControllerGetButton(gc, 9))  buttons |= 0x0040; /* LB */
+    if (SDL_GameControllerGetButton(gc, 10)) buttons |= 0x0080; /* RB */
+    if (SDL_GameControllerGetButton(gc, 11)) buttons |= 0x0100; /* Up */
+    if (SDL_GameControllerGetButton(gc, 12)) buttons |= 0x0200; /* Down */
+    if (SDL_GameControllerGetButton(gc, 13)) buttons |= 0x0400; /* Left */
+    if (SDL_GameControllerGetButton(gc, 14)) buttons |= 0x0800; /* Right */
+    if (SDL_GameControllerGetButton(gc, 7))  buttons |= 0x1000; /* LS */
+    if (SDL_GameControllerGetButton(gc, 8))  buttons |= 0x2000; /* RS */
+    return buttons;
+}
+
+/* Exported: get gamepad axis. axis: 0=LX, 1=LY, 2=RX, 3=RY, 4=LT, 5=RT */
+short SwitchGetGamepadAxis(int index, int axis) {
+    if (index < 0 || index >= s_num_controllers || !s_controllers[index])
+        return 0;
+    extern short SDL_GameControllerGetAxis(void *gc, int axis);
+    return SDL_GameControllerGetAxis(s_controllers[index], axis);
+}
+
+/* Exported: get number of connected controllers */
+int SwitchGetNumControllers(void) { return s_num_controllers; }
+
+int __wrap_SDL_PollEvent(void *event) {
+    /* On first call, open all game controllers */
+    if (!s_controllers_injected) {
+        s_controllers_injected = 1;
+
+        extern int SDL_NumJoysticks(void);
+        extern int SDL_IsGameController(int index);
+        extern void *SDL_GameControllerOpen(int index);
+
+        int num = SDL_NumJoysticks();
+        FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+        if (f) { fprintf(f, "[input] SDL_NumJoysticks=%d\n", num); fclose(f); }
+
+        for (int i = 0; i < num && i < 8; i++) {
+            if (SDL_IsGameController(i)) {
+                s_controllers[s_num_controllers] = SDL_GameControllerOpen(i);
+                if (s_controllers[s_num_controllers]) {
+                    f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+                    if (f) { fprintf(f, "[input] Opened controller %d -> slot %d\n", i, s_num_controllers); fclose(f); }
+                    s_num_controllers++;
+                }
+            }
+        }
+    }
+
+    return __real_SDL_PollEvent(event);
+}
+
 /* Wrap SDL_GL_GetProcAddress to intercept GL function lookups */
-extern void *SDL_GL_GetProcAddress(const char *proc);
+extern void *__real_SDL_GL_GetProcAddress(const char *proc);
+
+/* GL diagnostic wrappers */
+static int s_gl_diag_logged = 0;
+
+extern unsigned int glGetError(void);
+static unsigned int (*s_real_glGetError)(void) = NULL;
+
+/* Wrap glCompileShader to log shader compilation */
+extern void glCompileShader(unsigned int shader);
+extern void glGetShaderiv(unsigned int shader, unsigned int pname, int *params);
+extern void glGetShaderInfoLog(unsigned int shader, int maxLength, int *length, char *infoLog);
+
+static void (*s_real_glCompileShader)(unsigned int) = NULL;
+static void (*s_real_glGetShaderiv)(unsigned int, unsigned int, int *) = NULL;
+static void (*s_real_glGetShaderInfoLog)(unsigned int, int, int *, char *) = NULL;
+
+void __wrap_diag_glCompileShader(unsigned int shader) {
+    if (s_real_glCompileShader) s_real_glCompileShader(shader);
+
+    /* Check compilation status */
+    if (s_real_glGetShaderiv) {
+        int status = 0;
+        s_real_glGetShaderiv(shader, 0x8B81 /* GL_COMPILE_STATUS */, &status);
+
+        FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+        if (f) {
+            fprintf(f, "[GL] glCompileShader(%u) -> %s\n", shader, status ? "OK" : "FAILED");
+
+            if (!status && s_real_glGetShaderInfoLog) {
+                char log[512];
+                int len = 0;
+                s_real_glGetShaderInfoLog(shader, sizeof(log) - 1, &len, log);
+                log[len] = '\0';
+                fprintf(f, "[GL] Shader error: %s\n", log);
+            }
+            fclose(f);
+        }
+    }
+}
 
 void *__wrap_SDL_GL_GetProcAddress(const char *proc) {
     /* Intercept glGetString to return our patched version */
     if (proc && strcmp(proc, "glGetString") == 0)
         return (void *)&__wrap_glGetString;
 
-    return SDL_GL_GetProcAddress(proc);
+    void *addr = __real_SDL_GL_GetProcAddress(proc);
+
+    /* Capture real GL function pointers for diagnostics */
+    if (proc) {
+        if (strcmp(proc, "glGetError") == 0) s_real_glGetError = (void *)addr;
+        if (strcmp(proc, "glCompileShader") == 0) {
+            s_real_glCompileShader = (void *)addr;
+            addr = (void *)&__wrap_diag_glCompileShader; /* intercept */
+        }
+        if (strcmp(proc, "glGetShaderiv") == 0) s_real_glGetShaderiv = (void *)addr;
+        if (strcmp(proc, "glGetShaderInfoLog") == 0) s_real_glGetShaderInfoLog = (void *)addr;
+    }
+
+    /* Log GL version once on first proc lookup */
+    if (!s_gl_diag_logged && addr) {
+        s_gl_diag_logged = 1;
+        /* Query GL_VERSION (0x1F02) and GL_RENDERER (0x1F01) */
+        const unsigned char *ver = __wrap_glGetString(0x1F02);
+        const unsigned char *ren = __wrap_glGetString(0x1F01);
+        FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+        if (f) {
+            fprintf(f, "[GL] Version: %s\n", ver ? (char*)ver : "NULL");
+            fprintf(f, "[GL] Renderer: %s\n", ren ? (char*)ren : "NULL");
+            fclose(f);
+        }
+    }
+
+    return addr;
 }
 
 /* ========================================================================== */
@@ -1284,7 +1574,7 @@ long syscall(long number, ...) {
         va_end(args);
 
         if (info) {
-            memset(info, 0, 128); // Size of sysinfo on 64-bit is 112 bytes
+            memset(info, 0, 112); /* struct sysinfo on aarch64 = 112 bytes */
             unsigned long *ptr = (unsigned long *)info;
             ptr[0] = 1000;                // uptime
             ptr[4] = 262144;              // totalram (1GB in 4KB pages if mem_unit=4096)

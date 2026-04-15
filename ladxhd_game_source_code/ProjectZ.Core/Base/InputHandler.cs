@@ -8,6 +8,10 @@ using ProjectZ;
 using Microsoft.Xna.Framework.Input.Touch;
 #endif
 
+#if SWITCH
+using System.Runtime.InteropServices;
+#endif
+
 namespace ProjectZ.Base
 {
     #region InputCharacter
@@ -83,6 +87,23 @@ namespace ProjectZ.Base
         private static readonly bool _useAnalogTriggerFallback = true;
     #endif
 
+    #if SWITCH
+        [DllImport("*", EntryPoint = "SwitchGetGamepadButtons")]
+        private static extern uint SwitchGetGamepadButtons(int index);
+
+        [DllImport("*", EntryPoint = "SwitchGetGamepadAxis")]
+        private static extern short SwitchGetGamepadAxis(int index, int axis);
+
+        [DllImport("*", EntryPoint = "SwitchGetNumControllers")]
+        private static extern int SwitchGetNumControllers();
+
+        private static void SwitchInputPoll()
+        {
+            // SDL2 needs event pumping to update controller state
+            // This is done by MonoGame's SDL_PollEvent in the game loop
+        }
+    #endif
+
         private const float TriggerPressThreshold = 0.5f;
 
         public InputHandler(Game game)
@@ -113,10 +134,52 @@ namespace ProjectZ.Base
             _touchState = TouchPanel.GetState();
         #endif
 
+        #if SWITCH
+            PlatformInput.BeginFrame();
+            SwitchInputPoll();
+        #endif
+
             DetectGamePad();
 
             _lastGamePadState = _gamePadState;
             _gamePadState = GamePad.GetState(_gamePadIndex);
+
+        #if SWITCH
+            // If MonoGame GamePad doesn't work, build state from our native SDL2 polling
+            if (!_gamePadState.IsConnected && SwitchGetNumControllers() > 0)
+            {
+                uint buttons = SwitchGetGamepadButtons(0);
+                // Map native buttons to PlatformInput
+                if ((buttons & 0x0001) != 0) PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.A, true);
+                else PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.A, false);
+                if ((buttons & 0x0002) != 0) PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.B, true);
+                else PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.B, false);
+                if ((buttons & 0x0004) != 0) PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.X, true);
+                else PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.X, false);
+                if ((buttons & 0x0008) != 0) PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.Y, true);
+                else PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.Y, false);
+                if ((buttons & 0x0010) != 0) PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.Select, true);
+                else PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.Select, false);
+                if ((buttons & 0x0020) != 0) PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.Start, true);
+                else PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.Start, false);
+                if ((buttons & 0x0040) != 0) PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.LB, true);
+                else PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.LB, false);
+                if ((buttons & 0x0080) != 0) PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.RB, true);
+                else PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.RB, false);
+                if ((buttons & 0x0100) != 0) PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.Up, true);
+                else PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.Up, false);
+                if ((buttons & 0x0200) != 0) PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.Down, true);
+                else PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.Down, false);
+                if ((buttons & 0x0400) != 0) PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.Left, true);
+                else PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.Left, false);
+                if ((buttons & 0x0800) != 0) PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.Right, true);
+                else PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.Right, false);
+                if ((buttons & 0x1000) != 0) PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.LS, true);
+                else PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.LS, false);
+                if ((buttons & 0x2000) != 0) PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.RS, true);
+                else PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.RS, false);
+            }
+        #endif
 
             // Prevents input when Window is in the background (do we really want this?).
             if (!Game1.WasActive)

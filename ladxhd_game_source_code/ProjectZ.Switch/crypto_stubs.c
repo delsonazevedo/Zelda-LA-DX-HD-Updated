@@ -288,5 +288,22 @@ void *NetSecurityNative_ReleaseGssBuffer() { return NULL; }
 void *NetSecurityNative_ReleaseName() { return NULL; }
 void *NetSecurityNative_VerifyMic() { return NULL; }
 #include <unistd.h>
-ssize_t pread(int fd, void *buf, size_t count, off_t offset) { (void)fd;(void)buf;(void)count;(void)offset; return -1; }
-ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset) { (void)fd;(void)buf;(void)count;(void)offset; return -1; }
+/* pread/pwrite - implement via lseek+read/write+lseek (not atomic but functional) */
+#include <unistd.h>
+#include <errno.h>
+ssize_t pread(int fd, void *buf, size_t count, off_t offset) {
+    off_t old = lseek(fd, 0, SEEK_CUR);
+    if (old == (off_t)-1) return -1;
+    if (lseek(fd, offset, SEEK_SET) == (off_t)-1) return -1;
+    ssize_t ret = read(fd, buf, count);
+    lseek(fd, old, SEEK_SET);
+    return ret;
+}
+ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset) {
+    off_t old = lseek(fd, 0, SEEK_CUR);
+    if (old == (off_t)-1) return -1;
+    if (lseek(fd, offset, SEEK_SET) == (off_t)-1) return -1;
+    ssize_t ret = write(fd, buf, count);
+    lseek(fd, old, SEEK_SET);
+    return ret;
+}

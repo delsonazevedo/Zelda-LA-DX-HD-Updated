@@ -11,7 +11,7 @@ echo Linking...
 %GCC% %ARCH% ^
   -specs=ProjectZ.Switch\AOT_switch.specs ^
   -T ProjectZ.Switch\AOT_switch.ld ^
-  -Wl,--wrap=write -Wl,--wrap=main -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=pthread_create -Wl,--wrap=RaiseFailFastException -Wl,--wrap=glGetString -Wl,--wrap=SDL_GL_GetProcAddress ^
+  -Wl,--wrap=write -Wl,--wrap=main -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=pthread_create -Wl,--wrap=RaiseFailFastException -Wl,--wrap=glGetString -Wl,--wrap=SDL_GL_GetProcAddress -Wl,--wrap=opendir -Wl,--wrap=SDL_PollEvent ^
   -o ProjectZ.Switch\bin\SwitchRelease\ProjectZ.Switch.elf ^
   ProjectZ.Switch\obj\nativeaot_shims.o ^
   ProjectZ.Switch\obj\crypto_stubs.o ^
