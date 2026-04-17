@@ -1,4 +1,4 @@
-﻿using System.Threading;
+using System.Threading;
 using ProjectZ.InGame.Controls;
 using Microsoft.Xna.Framework;
 
@@ -13,8 +13,11 @@ namespace ProjectZ.Base
         private static volatile int _keyEventLast;
         private static volatile float _keyEventRightStickX;
         private static volatile float _keyEventRightStickY;
+        private static volatile float _keyEventLeftStickX;
+        private static volatile float _keyEventLeftStickY;
 
         public static Vector2 KeyEventRightStick => new Vector2(_keyEventRightStickX, _keyEventRightStickY);
+        public static Vector2 KeyEventLeftStick  => new Vector2(_keyEventLeftStickX,  _keyEventLeftStickY);
         public static bool KeyEventButtonDown(CButtons button) => (_keyEventDown & (int)button) != 0;
         public static bool KeyEventButtonPressed(CButtons button) => (_keyEventDown & (int)button) != 0 && (_keyEventLast & (int)button) == 0;
         public static bool KeyEventButtonReleased(CButtons button) => (_keyEventDown & (int)button) == 0 && (_keyEventLast & (int)button) != 0;
@@ -43,6 +46,12 @@ namespace ProjectZ.Base
         {
             _keyEventRightStickX = x;
             _keyEventRightStickY = y;
+        }
+
+        public static void SetKeyEventLeftStick(float x, float y)
+        {
+            _keyEventLeftStickX = x;
+            _keyEventLeftStickY = y;
         }
     }
 }

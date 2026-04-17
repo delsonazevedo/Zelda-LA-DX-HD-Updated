@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Input;
@@ -266,6 +266,11 @@ namespace ProjectZ.InGame.Controls
             Vector2 touchVec = VirtualController.GetRightStickOutput();
             if (touchVec != Vector2.Zero)
                 return touchVec;
+        #elif SWITCH
+            // Fallback to PlatformInput right stick populated by native SDL2 axis polling.
+            Vector2 switchRStick = PlatformInput.KeyEventRightStick;
+            if (Math.Abs(switchRStick.X) > GameSettings.DeadZone || Math.Abs(switchRStick.Y) > GameSettings.DeadZone)
+                return switchRStick;
         #endif
 
             return Vector2.Zero;
@@ -282,6 +287,11 @@ namespace ProjectZ.InGame.Controls
             Vector2 touchVec = VirtualController.GetLeftStickOutput();
             if (touchVec != Vector2.Zero)
                 return touchVec;
+        #elif SWITCH
+            // Fallback to PlatformInput left stick populated by native SDL2 axis polling.
+            Vector2 switchStick = PlatformInput.KeyEventLeftStick;
+            if (Math.Abs(switchStick.X) > GameSettings.DeadZone || Math.Abs(switchStick.Y) > GameSettings.DeadZone)
+                return switchStick;
         #endif
 
             return Vector2.Zero;
@@ -328,6 +338,9 @@ namespace ProjectZ.InGame.Controls
                 return true;
             if (PlatformInput.KeyEventButtonDown(button))
                 return true;
+        #elif SWITCH
+            if (PlatformInput.KeyEventButtonDown(button))
+                return true;
         #endif
 
             return false;
@@ -370,6 +383,9 @@ namespace ProjectZ.InGame.Controls
                 return true;
             if (PlatformInput.KeyEventButtonPressed(button))
                 return true;
+        #elif SWITCH
+            if (PlatformInput.KeyEventButtonPressed(button))
+                return true;
         #endif
             return false;
         }
@@ -397,6 +413,9 @@ namespace ProjectZ.InGame.Controls
         #if ANDROID
             if (VirtualController.ButtonReleased(button))
                 return true;
+            if (PlatformInput.KeyEventButtonReleased(button))
+                return true;
+        #elif SWITCH
             if (PlatformInput.KeyEventButtonReleased(button))
                 return true;
         #endif
@@ -441,6 +460,9 @@ namespace ProjectZ.InGame.Controls
                 return true;
             if (PlatformInput.KeyEventButtonDown(button))
                 return true;
+        #elif SWITCH
+            if (PlatformInput.KeyEventButtonDown(button))
+                return true;
         #endif
 
             return false;
@@ -473,6 +495,14 @@ namespace ProjectZ.InGame.Controls
                 if (PlatformInput.KeyEventButtonPressed(button))
                     pressedButtons |= button;
             }
+        #elif SWITCH
+            foreach (CButtons button in Enum.GetValues<CButtons>())
+            {
+                if (button == CButtons.None)
+                    continue;
+                if (PlatformInput.KeyEventButtonPressed(button))
+                    pressedButtons |= button;
+            }
         #endif
             return pressedButtons;
         }
@@ -500,6 +530,14 @@ namespace ProjectZ.InGame.Controls
                     continue;
                 if (VirtualController.ButtonPressed(button))  // <- was missing
                     return true;
+                if (PlatformInput.KeyEventButtonPressed(button))
+                    return true;
+            }
+        #elif SWITCH
+            foreach (CButtons button in Enum.GetValues<CButtons>())
+            {
+                if (button == CButtons.None)
+                    continue;
                 if (PlatformInput.KeyEventButtonPressed(button))
                     return true;
             }

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Input;
@@ -178,6 +178,30 @@ namespace ProjectZ.Base
                 else PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.LS, false);
                 if ((buttons & 0x2000) != 0) PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.RS, true);
                 else PlatformInput.SetKeyEventButton(InGame.Controls.CButtons.RS, false);
+
+                // Read left analog stick (axes 0=LX, 1=LY)
+                short rawLX = SwitchGetGamepadAxis(0, 0);
+                short rawLY = SwitchGetGamepadAxis(0, 1);
+                // Normalize from ±32767 to ±1f.
+                // SDL2 on Switch: positive Y = down, which matches the game's convention.
+                // Do NOT negate LY — the axis is already in the correct orientation.
+                float lx = rawLX / 32767f;
+                float ly = rawLY / 32767f;
+                PlatformInput.SetKeyEventLeftStick(lx, ly);
+
+                // Read right analog stick (axes 2=RX, 3=RY)
+                short rawRX = SwitchGetGamepadAxis(0, 2);
+                short rawRY = SwitchGetGamepadAxis(0, 3);
+                float rx = rawRX / 32767f;
+                float ry = rawRY / 32767f;
+                PlatformInput.SetKeyEventRightStick(rx, ry);
+            }
+            else
+            {
+                // MonoGame GamePad is working — clear the PlatformInput stick state so
+                // we don't mix stale native values with MonoGame values.
+                PlatformInput.SetKeyEventLeftStick(0f, 0f);
+                PlatformInput.SetKeyEventRightStick(0f, 0f);
             }
         #endif
 

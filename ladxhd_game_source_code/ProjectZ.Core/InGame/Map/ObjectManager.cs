@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
@@ -130,6 +130,15 @@ namespace ProjectZ.InGame.Map
 
         public void LoadObjects()
         {
+            // Force a GC collection before loading the new map's objects.
+            // On platforms without background GC (e.g. Switch with gcConcurrent=0),
+            // managed objects from the previous map would otherwise stay live until
+            // the next automatic collection, causing OOM when allocating closures
+            // for the new map's position listeners during AddObjectToMap.
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+
             // TODO_End tweak the size for best performance for the finished game
             // the size of the pools can be tweaked for faster update times
             _gameObjectPool = new ComponentPool(Owner, Owner.MapWidth, Owner.MapHeight, 32, 32);
@@ -146,13 +155,31 @@ namespace ProjectZ.InGame.Map
             // but NO it does NOT work and breaks the interaction between hole maps/rocks/flowers.
             foreach (var gameObj in ObjectList)
             {
-                var gameObject = GetGameObject(Owner, gameObj.Index, gameObj.Parameter);
-                AddObjectToMap(gameObject, false);
+                try
+                {
+                    var gameObject = GetGameObject(Owner, gameObj.Index, gameObj.Parameter);
+                    AddObjectToMap(gameObject, false);
+                }
+                catch (Exception ex)
+                {
+                    // On NativeAOT, a constructor exception propagates unhandled to FailFast.
+                    // Skip the bad object and continue loading the rest of the map.
+                    System.Diagnostics.Debug.WriteLine(
+                        $"[LoadObjects] Error creating object '{gameObj.Index}': {ex.GetType().Name}: {ex.Message}");
+                }
             }
             foreach (var gameObj in ObjectListB)
             {
-                var gameObject = GetGameObject(Owner, gameObj.Index, gameObj.Parameter);
-                AddObjectToMap(gameObject, true);
+                try
+                {
+                    var gameObject = GetGameObject(Owner, gameObj.Index, gameObj.Parameter);
+                    AddObjectToMap(gameObject, true);
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine(
+                        $"[LoadObjects] Error creating alt-object '{gameObj.Index}': {ex.GetType().Name}: {ex.Message}");
+                }
             }
             // done after calling the constructors before the init methode
             // stonespawner adds sprites that can be accessed in the init methode
@@ -815,25 +842,36 @@ namespace ProjectZ.InGame.Map
             if (gameObject == null || gameObject.IsDead)
                 return;
 
-            _poolSpawnedObjects.Add(gameObject);
-
-            // order is important because the draw pool does not update the last position value
-            // add the object to the drawable pool
-            if ((gameObject.ComponentsMask & DrawComponent.Mask) == DrawComponent.Mask)
+            try
             {
-                if (isAltObject)
-                    _drawPoolB.AddEntity(gameObject);
-                else
-                    _drawPool.AddEntity(gameObject);
+                _poolSpawnedObjects.Add(gameObject);
+
+                // order is important because the draw pool does not update the last position value
+                // add the object to the drawable pool
+                if ((gameObject.ComponentsMask & DrawComponent.Mask) == DrawComponent.Mask)
+                {
+                    if (isAltObject)
+                        _drawPoolB.AddEntity(gameObject);
+                    else
+                        _drawPool.AddEntity(gameObject);
+                }
+                // add the object to the pool
+                _gameObjectPool.AddEntity(gameObject);
+
+                // add key listeners
+                if ((gameObject.ComponentsMask & KeyChangeListenerComponent.Mask) == KeyChangeListenerComponent.Mask)
+                {
+                    var listener = (gameObject.Components[KeyChangeListenerComponent.Index] as KeyChangeListenerComponent).KeyChangeFunction;
+                    _keyChangeListeners.Add(listener);
+                }
             }
-            // add the object to the pool
-            _gameObjectPool.AddEntity(gameObject);
-
-            // add key listeners
-            if ((gameObject.ComponentsMask & KeyChangeListenerComponent.Mask) == KeyChangeListenerComponent.Mask)
+            catch (Exception ex)
             {
-                var listener = (gameObject.Components[KeyChangeListenerComponent.Index] as KeyChangeListenerComponent).KeyChangeFunction;
-                _keyChangeListeners.Add(listener);
+                // On NativeAOT (Switch), unhandled exceptions cause instant FailFast.
+                // Catch here so a single bad object does not crash the whole map load.
+                // Log the exception type so we can identify the root cause from logs.
+                System.Diagnostics.Debug.WriteLine(
+                    $"[AddObjectToMap] {ex.GetType().Name}: {ex.Message}");
             }
         }
 

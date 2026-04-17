@@ -1,4 +1,4 @@
-﻿using ProjectZ.InGame.Controls;
+using ProjectZ.InGame.Controls;
 using ProjectZ.InGame.Things;
 
 namespace ProjectZ.InGame.SaveLoad
@@ -47,6 +47,11 @@ namespace ProjectZ.InGame.SaveLoad
             GameSettings.GameScale = saveManager.GetInt("GameScale", GameSettings.GameScale);
             GameSettings.UiScale = saveManager.GetInt("UIScale", GameSettings.UiScale);
             GameSettings.ScreenMode = saveManager.GetInt("ScreenMode", GameSettings.ScreenMode);
+        #if SWITCH
+            // On Switch, exclusive and borderless fullscreen both cause zoom/scaling issues.
+            // Always force windowed mode so the render target fills the screen correctly.
+            GameSettings.ScreenMode = 0;
+        #endif
             GameSettings.VerticalSync = saveManager.GetBool("VerticalSync", GameSettings.VerticalSync);
             GameSettings.OpaqueHudBg = saveManager.GetBool("OpaqueHudBg", GameSettings.OpaqueHudBg);
 

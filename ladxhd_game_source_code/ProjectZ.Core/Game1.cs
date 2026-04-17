@@ -1,4 +1,4 @@
-﻿﻿using System;
+using System;
 using System.IO;
 using System.Threading;
 using GBSPlayer;
@@ -169,8 +169,10 @@ namespace ProjectZ
 
             // Use max game scale set by lahdmod file or default value set above.
         #if SWITCH
-            // Limit scale on Switch to avoid over-zooming on 720p/1080p.
-            MaxGameScale = 5;
+            // Switch: allow up to scale 8 so auto-scale picks a good value.
+            // 720p → min(1280/160, 720/128)=5.6 → scale 5 (viewport 256×144)
+            // 1080p → min(1920/160, 1080/128)=8.4 → capped at 8 → scale 6 (viewport 320×180)
+            MaxGameScale = 8;
         #else
             MaxGameScale = max_game_scale;
         #endif
@@ -226,7 +228,7 @@ namespace ProjectZ
                 Graphics.PreferredBackBufferWidth = 1280;
                 Graphics.PreferredBackBufferHeight = 720;
             }
-            Graphics.IsFullScreen = true;
+            Graphics.IsFullScreen = false; // Switch SDL2 fills the screen natively; exclusive fullscreen causes zoom + crash
         #endif
 
             Graphics.ApplyChanges();
@@ -600,6 +602,7 @@ namespace ProjectZ
                         $"RenderWidth/Height: {RenderWidth}x{RenderHeight}\n" +
                         $"GameScale: {GameSettings.GameScale}\n" +
                         $"MaxGameScale: {MaxGameScale}\n" +
+                        $"CameraScale: {MapManager.Camera.Scale}\n" +
                         $"Viewport: {GraphicsDevice.Viewport.Width}x{GraphicsDevice.Viewport.Height}\n");
                 } catch { }
             #endif
@@ -1074,11 +1077,19 @@ namespace ProjectZ
                 int maxScale = MaxGameScale + 1;
 
                 // Calculate the game scale that is used for auto scaling.
-                float gameScale = MathHelper.Clamp(Math.Min(WindowWidth / 160, WindowHeight / 128), 1, maxScale);
+                float gameScale = MathHelper.Clamp(Math.Min(WindowWidth / 160f, WindowHeight / 128f), 1, maxScale);
                 float usedScale = gameScale;
 
                 if (GameSettings.GameScale == maxScale)
+                {
+#if SWITCH
+                    // On Switch the screen is exactly 720p or 1080p — use the full calculated
+                    // scale without halving so the game fills the screen at the right pixel density.
+                    usedScale = MathHelper.Clamp(MathF.Floor(gameScale), 1, MaxGameScale);
+#else
                     usedScale = gameScale / 2;
+#endif
+                }
 
                 // If set to autoscale (Game1.MaxGameScale + 1) used the calculated value; otherwise use the value set by the user.
                 MapManager.Camera.Scale = GameSettings.GameScale == maxScale

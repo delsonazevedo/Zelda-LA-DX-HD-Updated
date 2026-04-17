@@ -88,8 +88,11 @@ static void _atexit_handler(void) {
     if (f) { fprintf(f, "[shim] atexit handler - process terminating\n"); fflush(f); fclose(f); }
 }
 
-/* Flag to reduce logging after boot completes (set after first game frame) */
-static int s_boot_complete = 0;
+/* Flag to reduce logging after boot completes (volatile so all threads + compiler see the write) */
+static volatile int s_boot_complete = 0;
+
+/* Forward declaration so _early_log_init (constructor) can call _trace before it is defined */
+static void _trace(const char *msg);
 
 __attribute__((constructor(101)))
 static void _early_log_init(void) {
@@ -103,28 +106,64 @@ static void _early_log_init(void) {
     extern char _start[];
     s_module_base = (void *)_start;
 
-    /* Force the .NET CoreCLR GC Heap Hard Limit to ~128MB so it does not fail
-       to VirtualReserve large continuous mappings in libnx's constrained heap.
-       Using hex format exactly as supported by .NET */
+    /* GCHeapHardLimit: the decimal value "8000000" (~7.6MB) keeps the GC in
+       a conservative mode for segment sizing on Switch.
+       DO NOT change to a valid hex value without ensuring mmap can handle it. */
     setenv("DOTNET_GCHeapHardLimit", "8000000", 1);
 
-    /* Try to open a log file on the SD card early. If this succeeds we know
-       the romfs / sdmc is mounted and basic libc is working. */
-    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "w");
-    if (f) {
-        fprintf(f, "[boot] nativeaot_shims constructors running\n");
-        fflush(f);
-        fclose(f);
-    }
+    /* CRITICAL: Disable concurrent (background) GC.
+       The NativeAOT workstation GC uses PalHijack() to suspend game threads
+       via pthread_kill signals for background collection. Switch's HOS does
+       not reliably deliver these signals, causing PalHijack to time out and
+       call abort(). With gcConcurrent=0, all GC runs are stop-the-world and
+       PalHijack is never called. GC pauses may be slightly longer but the
+       game will not crash from signal delivery failures. */
+    setenv("DOTNET_gcConcurrent",   "0",       1);
+
+    /* Write initial message to buffer; will be flushed by __wrap_main */
+    _trace("[boot] nativeaot_shims constructors running");
 }
 
 /* ========================================================================== */
 /*  errno - glibc uses __errno_location(), newlib uses a different mechanism  */
 /* ========================================================================== */
 
-static void _trace(const char *func) {
-    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
-    if (f) { fprintf(f, "[shim] %s\n", func); fclose(f); }
+/* ========================================================================== */
+/*  Boot log — buffered to avoid fopen/fclose on every shim call.            */
+/*  After s_boot_complete=1, _trace() becomes a no-op so area transitions   */
+/*  don't stall on SD-card writes.                                           */
+/* ========================================================================== */
+
+#define TRACE_BUF_SIZE (64 * 1024)   /* 64 KB ring buffer */
+static char  s_trace_buf[TRACE_BUF_SIZE];
+static int   s_trace_len = 0;
+static int   s_trace_flushed = 0;
+
+static void _trace_flush(void) {
+    if (s_trace_len == 0) return;
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", s_trace_flushed ? "a" : "w");
+    if (f) {
+        fwrite(s_trace_buf, 1, s_trace_len, f);
+        fflush(f);
+        fclose(f);
+    }
+    s_trace_len = 0;
+    s_trace_flushed = 1;
+}
+
+static void _trace(const char *msg) {
+    /* After boot is complete, stop logging shim noise */
+    if (s_boot_complete) return;
+
+    int needed = snprintf(s_trace_buf + s_trace_len,
+                          TRACE_BUF_SIZE - s_trace_len,
+                          "%s\n", msg);
+    if (needed < 0) return;
+    s_trace_len += needed;
+    if (s_trace_len >= TRACE_BUF_SIZE - 512) {
+        /* Buffer nearly full — flush now */
+        _trace_flush();
+    }
 }
 
 int *__errno_location(void) {
@@ -170,13 +209,8 @@ static void _init_stderr(void) {
         setvbuf(stderr, NULL, _IONBF, 0);
     }
 
-    /* Update the boot log now that stderr is set up. */
-    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
-    if (f) {
-        fprintf(f, "[boot] stderr redirected to native_stderr.log\n");
-        fflush(f);
-        fclose(f);
-    }
+    /* Update the boot log now that stderr is set up (use trace buffer). */
+    _trace("[boot] stderr redirected to native_stderr.log");
 }
 
 /* ========================================================================== */
@@ -267,11 +301,47 @@ void __wrap_RaiseFailFastException(void) {
     void *caller = __builtin_return_address(0);
     FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
     if (f) {
-        fprintf(f, "[FAILFAST] RaiseFailFastException called from %p\n", caller);
+        fprintf(f, "[CRASH] RaiseFailFastException! caller=%p\n", caller);
         fflush(f);
         fclose(f);
     }
-    __real_RaiseFailFastException();
+    if (stderr) { fprintf(stderr, "[CRASH] RaiseFailFastException caller=%p\n", caller); fflush(stderr); }
+    __builtin_trap();
+}
+
+/* ========================================================================== */
+/*  GC Thread Suspension — Switch HOS compatibility                           */
+/*                                                                            */
+/*  PalHijack() is called by ThreadStore::SuspendAllThreads() for every       */
+/*  stop-the-world GC collection (both triggered and compulsory). It sends a  */
+/*  POSIX signal via pthread_kill() to redirect the target thread to a GC     */
+/*  safepoint. On Switch HOS, this signal is never delivered to the thread:   */
+/*  WaitForSingleObjectEx() times out waiting for acknowledgment and calls    */
+/*  RaiseFailFastException()→abort(). This happens even with gcConcurrent=0  */
+/*  because stop-the-world GC still requires ThreadStore::SuspendAllThreads.  */
+/*                                                                            */
+/*  Fix: returning 0 (false) tells the GC that the thread is ALREADY in       */
+/*  preemptive mode (safe to collect without suspension). This is valid for   */
+/*  all Switch threads other than the main game thread:                       */
+/*   - Audio thread: blocked in OpenAL/libnx native code (preemptive)        */
+/*   - Timer threads: sleeping in native libnx syscalls (preemptive)          */
+/*   - IO threads: blocked on file I/O (preemptive)                           */
+/*  The main game thread (the one triggering the allocation→GC) is already   */
+/*  at a safepoint by virtue of being inside RhpNewObject/GCHeap::Alloc.     */
+/* ========================================================================== */
+
+int __wrap_PalHijack(void *pThread, void *callback, void *pCallbackContext) {
+    (void)pThread; (void)callback; (void)pCallbackContext;
+    /* Signal-based thread hijacking is not supported on Switch HOS.
+       Instead of signalling, yield the CPU repeatedly so that cooperative
+       managed threads (e.g. the NativeAOT finalizer thread) have time to
+       reach their next GC safepoint poll and self-suspend voluntarily.
+       Without this yield, the GC can begin the mark phase while the
+       finalizer thread is mid-managed-code, causing null vtable reads
+       (Data Abort at address 0) in mark_object_simple1.
+       32 yields ≈ 0.5-2 ms per GC collection — acceptable stutter cost. */
+    for (int i = 0; i < 32; i++) sched_yield();
+    return 0; /* 0 = thread is now expected to be at a safepoint */
 }
 
 /* ========================================================================== */
@@ -386,9 +456,10 @@ void *dlsym(void *handle, const char *symbol) {
     extern void *dlsym_lookup(const char *name);
     void *addr = dlsym_lookup(symbol);
 
-    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
-    if (f) { fprintf(f, "[shim] dlsym(%s) -> %p\n", symbol, addr); fclose(f); }
-
+    if (!s_boot_complete) {
+        FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+        if (f) { fprintf(f, "[shim] dlsym(%s) -> %p\n", symbol, addr); fclose(f); }
+    }
     if (!addr)
         snprintf(s_dlerror_msg, sizeof(s_dlerror_msg), "dlsym: %s not found", symbol);
     return addr;
@@ -513,53 +584,51 @@ int __libc_current_sigrtmin(void) { return 32; }
 int __libc_current_sigrtmax(void) { return 64; }
 
 /* ========================================================================== */
-/*  Memory mapping — NativeAOT GC uses mmap for heap management.             */
+/*  Memory mapping — GC uses mmap for heap management.                        */
 /*                                                                            */
-/*  The GC reserves large regions with PROT_NONE then commits them via       */
-/*  mprotect. We can't emulate that exactly with malloc, so we allocate       */
-/*  committed memory immediately. The GC will still call mprotect/madvise    */
-/*  on sub-ranges — we just no-op those.                                      */
-/*                                                                            */
-/*  Important: MAP_FIXED is deliberately ignored (we can't honour it safely  */
-/*  without a full virtual memory manager).                                   */
+/*  Simple strategy: every mmap is backed by aligned_alloc immediately.       */
+/*  MAP_FIXED ("commit") is a no-op because the full range was already        */
+/*  physically allocated by the initial VirtualReserve call.                  */
 /* ========================================================================== */
 
 #include <switch.h>
 
-/* mmap flags we care about (MAP_ANON / MAP_ANONYMOUS) */
 #ifndef MAP_ANONYMOUS
 #define MAP_ANONYMOUS 0x20
 #endif
 #ifndef MAP_ANON
 #define MAP_ANON MAP_ANONYMOUS
 #endif
-
 #define GLIBC_MAP_FIXED 0x10
 
 void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
-    if (length == 0) return (void *)(uintptr_t)-1;
-    
-    // CoreCLR GC uses MAP_FIXED to "commit" memory chunks from a previously "reserved" large block.
-    // Since our initial VirtualReserve mmap (without MAP_FIXED) must physically allocate the entire
-    // block via aligned_alloc, the memory at `addr` is ALREADY physically backed and valid!
-    // If we re-allocate here, we DESTROY the GC's contiguous memory pointers!
+    (void)prot; (void)fd; (void)offset;
+    if (length == 0) return (void*)(uintptr_t)-1;
+
+    /* MAP_FIXED = GC committing sub-pages from an already-allocated block. */
     if (flags & GLIBC_MAP_FIXED) {
-        if (!addr) return (void *)(uintptr_t)-1;
-        // The memory is already allocated and zeroed by the large initial VirtualReserve block.
-        // We just return success.
+        if (!addr) return (void*)(uintptr_t)-1;
         return addr;
     }
 
     size_t aligned = (length + 0xFFFULL) & ~0xFFFULL;
+
     void *p = aligned_alloc(0x1000, aligned);
-    
-    if (!p) { 
-        errno = ENOMEM; return (void *)(uintptr_t)-1; 
+
+    /* DIAGNOSTIC: always log every non-MAP_FIXED mmap so we can see the GC's
+       allocation pattern even after boot_complete. Remove once stable. */
+    {
+        FILE *lf = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+        if (lf) {
+            fprintf(lf, "[mmap] %zuMB -> %s\n",
+                    aligned >> 20, p ? "OK" : "FAILED");
+            fflush(lf);
+            fclose(lf);
+        }
     }
-    
-    // Zero initialize memory to satisfy NativeAOT MAP_ANONYMOUS expectations
+
+    if (!p) { errno = ENOMEM; return (void*)(uintptr_t)-1; }
     memset(p, 0, aligned);
-    
     return p;
 }
 
@@ -569,11 +638,8 @@ void *mmap64(void *addr, size_t length, int prot, int flags, int fd, long long o
 
 int munmap(void *addr, size_t length) {
     (void)addr; (void)length;
-    /* Do NOT call free() here. The NativeAOT GC calls munmap on sub-ranges of
-       large blocks that were allocated as a single aligned_alloc in mmap().
-       Freeing a sub-pointer corrupts the newlib malloc heap and crashes.
-       Since this is a game (not a long-running server), leaking decommitted
-       memory on shutdown is acceptable. */
+    /* Do NOT free: GC munmaps sub-ranges of a large aligned_alloc block.
+       Freeing a sub-pointer corrupts the malloc heap. */
     return 0;
 }
 
@@ -743,8 +809,11 @@ FILE *fopen64(const char *path, const char *mode) {
     char fixbuf[512];
     const char *fixed = _fix_path(path, fixbuf, sizeof(fixbuf));
 
-    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
-    if (f) { fprintf(f, "[shim] fopen64(%s) -> %s\n", path, fixed); fclose(f); }
+    if (!s_boot_complete) {
+        char msg[600];
+        snprintf(msg, sizeof(msg), "[shim] fopen64(%s) -> %s", path, fixed);
+        _trace(msg);
+    }
 
     return fopen(fixed, mode);
 }
@@ -931,8 +1000,12 @@ extern DIR *__real_opendir(const char *name);
 DIR *__wrap_opendir(const char *name) {
     char fixbuf[512];
     const char *fixed = _fix_path(name, fixbuf, sizeof(fixbuf));
-    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
-    if (f) { fprintf(f, "[shim] opendir(%s) -> %s\n", name, fixed); fclose(f); }
+    /* Only log during boot; after boot opendir is called every frame for Mods */
+    if (!s_boot_complete) {
+        char msg[600];
+        snprintf(msg, sizeof(msg), "[shim] opendir(%s) -> %s", name, fixed);
+        _trace(msg);
+    }
     return __real_opendir(fixed);
 }
 
@@ -1041,20 +1114,22 @@ ssize_t __wrap_write(int fd, const void *buf, size_t count) {
 extern int __real_main(int argc, char **argv);
 
 int __wrap_main(int argc, char **argv) {
-    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
-    if (f) {
-        fprintf(f, "[boot] calling __real_main\n");
-        fclose(f);
+    /* Flush all buffered boot-time trace messages in one SD-card write */
+    _trace("[boot] calling __real_main");
+    {
+        char tmp[64];
+        snprintf(tmp, sizeof(tmp), "[boot] about to call __real_main at %p", (void*)__real_main);
+        _trace(tmp);
     }
+    _trace_flush();
 
-    FILE *f2 = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
-    if (f2) { fprintf(f2, "[boot] about to call __real_main at %p\n", (void*)__real_main); fclose(f2); }
-
+    /* After flush, silence per-call shim logging to avoid SD-card stalls */
     s_boot_complete = 1;
 
     int ret = __real_main(argc, argv);
 
-    f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    /* Log exit code — s_boot_complete is already 1 so write directly */
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
     if (f) {
         fprintf(f, "[boot] __real_main returned: %d\n", ret);
         fflush(f);
@@ -1109,8 +1184,12 @@ int prctl(int option, ...) {
 /* ========================================================================== */
 
 long sysconf(int name) {
-    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
-    if (f) { fprintf(f, "[shim] sysconf(%d)\n", name); fclose(f); }
+    /* Log only during boot — GC probes this hundreds of times per second during gameplay */
+    if (!s_boot_complete) {
+        char msg[32];
+        snprintf(msg, sizeof(msg), "[shim] sysconf(%d)", name);
+        _trace(msg);
+    }
 
     switch (name) {
         case _SC_PAGESIZE:          return 4096;
@@ -1172,12 +1251,14 @@ int uname(void *buf) {
 #define HWCAP_ATOMICS  (1 << 8)
 
 long getauxval(unsigned long type) {
-    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
-    if (f) { fprintf(f, "[shim] getauxval(%lu)\n", type); fclose(f); }
+    if (!s_boot_complete) {
+        char msg[32];
+        snprintf(msg, sizeof(msg), "[shim] getauxval(%lu)", type);
+        _trace(msg);
+    }
 
     switch (type) {
         case AT_HWCAP:
-            /* Cortex-A57 supports FP, NEON, AES, SHA1, SHA2, CRC32 */
             return HWCAP_FP | HWCAP_ASIMD | HWCAP_AES | HWCAP_PMULL |
                    HWCAP_SHA1 | HWCAP_SHA2 | HWCAP_CRC32;
         case AT_HWCAP2:
@@ -1447,15 +1528,19 @@ int __wrap_SDL_PollEvent(void *event) {
         extern void *SDL_GameControllerOpen(int index);
 
         int num = SDL_NumJoysticks();
-        FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
-        if (f) { fprintf(f, "[input] SDL_NumJoysticks=%d\n", num); fclose(f); }
+        {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "[input] SDL_NumJoysticks=%d", num);
+            _trace(msg);
+        }
 
         for (int i = 0; i < num && i < 8; i++) {
             if (SDL_IsGameController(i)) {
                 s_controllers[s_num_controllers] = SDL_GameControllerOpen(i);
                 if (s_controllers[s_num_controllers]) {
-                    f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
-                    if (f) { fprintf(f, "[input] Opened controller %d -> slot %d\n", i, s_num_controllers); fclose(f); }
+                    char msg[64];
+                    snprintf(msg, sizeof(msg), "[input] Opened controller %d -> slot %d", i, s_num_controllers);
+                    _trace(msg);
                     s_num_controllers++;
                 }
             }
@@ -1491,18 +1576,24 @@ void __wrap_diag_glCompileShader(unsigned int shader) {
         int status = 0;
         s_real_glGetShaderiv(shader, 0x8B81 /* GL_COMPILE_STATUS */, &status);
 
-        FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
-        if (f) {
-            fprintf(f, "[GL] glCompileShader(%u) -> %s\n", shader, status ? "OK" : "FAILED");
-
-            if (!status && s_real_glGetShaderInfoLog) {
-                char log[512];
-                int len = 0;
-                s_real_glGetShaderInfoLog(shader, sizeof(log) - 1, &len, log);
-                log[len] = '\0';
-                fprintf(f, "[GL] Shader error: %s\n", log);
+        if (!status) {
+            /* Shader FAILED: always write, this is critical data */
+            FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+            if (f) {
+                fprintf(f, "[GL] glCompileShader(%u) -> FAILED\n", shader);
+                if (s_real_glGetShaderInfoLog) {
+                    char log[512]; int len = 0;
+                    s_real_glGetShaderInfoLog(shader, sizeof(log) - 1, &len, log);
+                    log[len] = '\0';
+                    fprintf(f, "[GL] Shader error: %s\n", log);
+                }
+                fclose(f);
             }
-            fclose(f);
+        } else {
+            /* Shader OK: use buffered trace (no-op after boot) */
+            char msg[48];
+            snprintf(msg, sizeof(msg), "[GL] glCompileShader(%u) -> OK", shader);
+            _trace(msg);
         }
     }
 }
@@ -1563,8 +1654,11 @@ void freeifaddrs(void *ifa) { (void)ifa; }
 /* ========================================================================== */
 
 long syscall(long number, ...) {
-    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
-    if (f) { fprintf(f, "[shim] syscall(%ld)\n", number); fclose(f); }
+    if (!s_boot_complete) {
+        char msg[32];
+        snprintf(msg, sizeof(msg), "[shim] syscall(%ld)", number);
+        _trace(msg);
+    }
 
     // sys_sysinfo (179) - CoreCLR queries this for RAM size!
     if (number == 179) {
@@ -1582,9 +1676,6 @@ long syscall(long number, ...) {
             // On aarch64, mem_unit is at offset 12*8 = 96
             unsigned int *uptr = (unsigned int *)((char*)info + 96);
             *uptr = 4096;                 // mem_unit = 4096
-            
-            f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
-            if (f) { fprintf(f, "[shim] syscall(179) populated\n"); fclose(f); }
         }
         return 0;
     }
@@ -1611,4 +1702,18 @@ int sigemptyset(sigset_t *set) {
 int futimens(int fd, const struct timespec times[2]) {
     (void)fd; (void)times;
     return 0;
+}
+
+/* ========================================================================== */
+/*  __wrap_abort: log before dying so we see the abort source                */
+/* ========================================================================== */
+void __wrap_abort(void) {
+    void *caller = __builtin_return_address(0);
+    FILE *f = fopen("sdmc:/switch/zelda-ladxhd/boot.log", "a");
+    if (f) {
+        fprintf(f, "[shim] abort() caller=%p\n", caller);
+        fflush(f);
+        fclose(f);
+    }
+    __builtin_trap();
 }

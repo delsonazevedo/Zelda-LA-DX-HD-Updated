@@ -133,7 +133,15 @@ namespace ProjectZ.InGame.GameSystems
                 if (_finishedLoading && _changeMapCount >= ChangeMapTime + BlackScreenDelay + AdditionalBlackScreenDelay)
                 {
                     if (_loadingException != null)
-                        throw new Exception("Map loading thread failed.", _loadingException);
+                    {
+                        // On NativeAOT (Switch), throwing here propagates unhandled to FailFast.
+                        // Log the error and reset the transition so the game can continue.
+                        System.Diagnostics.Debug.WriteLine(
+                            $"[MapTransition] Loading thread failed: {_loadingException}");
+                        _loadingException = null;
+                        CurrentState = TransitionState.Idle;
+                        return;
+                    }
 
                     FinishLoading();
                     CurrentState = TransitionState.TransitionBlank_1;
@@ -222,7 +230,15 @@ namespace ProjectZ.InGame.GameSystems
             if (GameSettings.ClassicCamera || (!GameSettings.ClassicCamera && GameSettings.ModernOverworld) || MapManager.ObjLink.BlackScreenOverride)
                 Game1.GameManager.DrawPlayerOnTopPercentage = 0;
 
-            _transitionObject.Draw(spriteBatch);
+            try
+            {
+                _transitionObject.Draw(spriteBatch);
+            }
+            catch (Exception ex)
+            {
+                // On NativeAOT, a rendering exception here propagates unhandled to FailFast.
+                System.Diagnostics.Debug.WriteLine($"[MapTransition.Draw] {ex.GetType().Name}: {ex.Message}");
+            }
         }
 
         public void SetColorMode(Color color, float colorTransparency, bool playerOnTop = true)
@@ -553,10 +569,12 @@ namespace ProjectZ.InGame.GameSystems
             }
             // Getting the music to work correct with the map loading changes has been a nightmare. The
             // easiest place to handle if it restarts is here so give it a method to set it all up.
-            SetUpMusic(mm, 1);
+            try { SetUpMusic(mm, 1); }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[FinishLoading] SetUpMusic(1): {ex.GetType().Name}: {ex.Message}"); }
 
             // Finish loading map
-            mm.FinishLoadingMap(mm.CurrentMap);
+            try { mm.FinishLoadingMap(mm.CurrentMap); }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[FinishLoading] FinishLoadingMap: {ex.GetType().Name}: {ex.Message}"); }
 
             // If classic camera is enabled then find the closest camera. Do not try to find a camera
             // field object during ocarina teleport or it will pan to the nearest one that is found.
@@ -564,17 +582,23 @@ namespace ProjectZ.InGame.GameSystems
                 Game1.ClassicCamera.FindClosestCoords();
 
             // Update the transition into the new map.
-            MapManager.ObjLink.UpdateMapTransitionIn(0);
+            try { MapManager.ObjLink.UpdateMapTransitionIn(0); }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[FinishLoading] UpdateMapTransitionIn: {ex.GetType().Name}: {ex.Message}"); }
 
             // Finish setting up the music. It needed to be split across two stages.
-            SetUpMusic(mm, 2);
+            try { SetUpMusic(mm, 2); }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[FinishLoading] SetUpMusic(2): {ex.GetType().Name}: {ex.Message}"); }
 
             // Center the camera after the map is done loading.
-            var goalPosition = mm.GetCameraTarget();
-            if (_centerCamera)
-                MapManager.Camera.ForceUpdate(goalPosition);
-            else
-                MapManager.Camera.SoftUpdate(goalPosition);
+            try
+            {
+                var goalPosition = mm.GetCameraTarget();
+                if (_centerCamera)
+                    MapManager.Camera.ForceUpdate(goalPosition);
+                else
+                    MapManager.Camera.SoftUpdate(goalPosition);
+            }
+            catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"[FinishLoading] Camera: {ex.GetType().Name}: {ex.Message}"); }
         }
     }
 }
