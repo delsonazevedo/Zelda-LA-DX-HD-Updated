@@ -1,4 +1,4 @@
-﻿using System.Threading;
+using System.Threading;
 using ProjectZ.InGame.Things;
 
 namespace GBSPlayer
@@ -194,42 +194,21 @@ namespace GBSPlayer
             SoundGenerator.SetVolume(_volume * _volumeMultiplier);
         }
 
-        public void StartThread()
+        public void Update()
         {
-            // Don’t start twice
-            if (_updateThread != null && _updateThread.IsAlive)
-                return;
-
-            _exitThread = false;
-
-            _updateThread = new Thread(UpdateThread)
+            lock (_updateLock)
             {
-                IsBackground = true,
-                Name = "GBSPlayer.UpdateThread"
-            };
-
-            _updateThread.Start();
-        }
-
-        public void UpdateThread()
-        {
-            while (!_exitThread)
-            {
-                lock (_updateLock)
+                var req = _pendingTrack;
+                if (req >= 0)
                 {
-                    var req = _pendingTrack;
-                    if (req >= 0)
-                    {
-                        _pendingTrack = -1;
+                    _pendingTrack = -1;
 
-                        var song = (byte)req;
-                        if (CurrentTrack != song)
-                            StartTrack_NoLock(song);
-                    }
-                    if (Cpu.IsRunning)
-                        Cpu.Update();
+                    var song = (byte)req;
+                    if (CurrentTrack != song)
+                        StartTrack_NoLock(song);
                 }
-                Thread.Sleep(5);
+                if (Cpu.IsRunning)
+                    Cpu.Update();
             }
         }
     }

@@ -79,6 +79,9 @@ namespace ProjectZ
         private const double _startDelayTime = 1.5;
         private double _startDelayElapsed;
         private bool _startDelayFinished;
+    #if SWITCH
+        private int _switchGcCounter;
+    #endif
 
         public static int MaxGameScale;
         public static int UiScale;
@@ -366,7 +369,6 @@ namespace ProjectZ
 
             // Initialize the GBS Player and load in the Link's Awakening GBS file.
             GbsPlayer.LoadFile(Path.Combine(Values.PathDataFolder, "Music", "awakening.gbs"));
-            GbsPlayer.StartThread();
 
             // set the fps settings of the game
             UpdateFpsSettings();
@@ -407,6 +409,25 @@ namespace ProjectZ
 
         protected override void Update(GameTime gameTime)
         {
+        #if SWITCH
+            // The Switch NativeAOT heap is locked at the boot-time reservation
+            // (~700MB per boot.log), with no ability to expand. Previous attempts
+            // used GCCollectionMode.Optimized which lets the GC skip runs — on
+            // Switch, skipping means accumulating pressure until OOM surfaces in
+            // a random Draw or Update path. Force a gen0/1 collection every 10s
+            // so short-lived allocations (strings, CPositions, sort buffers) get
+            // reclaimed before they promote to gen2 and stick around.
+            _switchGcCounter++;
+            if (_switchGcCounter >= 600) // ~10s @ 60 FPS
+            {
+                _switchGcCounter = 0;
+                GC.Collect(1, GCCollectionMode.Forced, blocking: true, compacting: false);
+            }
+            else if ((_switchGcCounter & 0x3F) == 0) // every ~1s
+            {
+                GC.Collect(0, GCCollectionMode.Forced, blocking: true, compacting: false);
+            }
+        #endif
             // Startup black screen delay.
             if (!_startDelayFinished)
             {
@@ -557,6 +578,7 @@ namespace ProjectZ
 
             // Pump GBS audio on the game thread
             GbsPlayer.Pump();
+            GbsPlayer.Update();
 
             if (_finishedLoading && ShowDebugText)
             {

@@ -72,7 +72,22 @@ namespace ProjectZ.InGame.GameObjects
         }
         // Link Position
         public Vector2 Position => EntityPosition.Position;
-        public CPosition CenterPosition => new CPosition(EntityPosition.X, EntityPosition.Y - 4, EntityPosition.Z);
+
+        // CenterPosition is accessed in hot paths (ObjectManager.Update, Camera, many enemies).
+        // Previously allocated a new CPosition (+ its Dictionary) every access -> OOM after
+        // extended gameplay on Switch. Now we reuse a single cached instance and Set() it.
+        private CPosition _centerPositionCache;
+        public CPosition CenterPosition
+        {
+            get
+            {
+                if (_centerPositionCache == null)
+                    _centerPositionCache = new CPosition(EntityPosition.X, EntityPosition.Y - 4, EntityPosition.Z);
+                else
+                    _centerPositionCache.Set(new Vector3(EntityPosition.X, EntityPosition.Y - 4, EntityPosition.Z));
+                return _centerPositionCache;
+            }
+        }
         public float PosX => EntityPosition.X;
         public float PosY => EntityPosition.Y;
         public float PosZ => EntityPosition.Z;

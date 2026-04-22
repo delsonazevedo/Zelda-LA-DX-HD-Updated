@@ -28,6 +28,15 @@ namespace ProjectZ.InGame.GameObjects.NPCs
         private readonly InteractComponent _interactionComponent;
 
         private readonly string _dialogId;
+        // Precomputed save-manager key strings. Previously OnKeyChange allocated
+        // 5 new strings per invocation via `_dialogId + "Animation"` etc.; with
+        // ~20 NPCs per map and key changes firing several times per frame, this
+        // was consuming ~100 string allocations per tick. Cache them once.
+        private readonly string _animationKey;
+        private readonly string _moveKey;
+        private readonly string _jumpKey;
+        private readonly string _rangeKey;
+        private readonly string _fadeKey;
         private string _currentAnimation;
         private string _spawnCondition;
         private float _lookCounter;
@@ -62,6 +71,11 @@ namespace ProjectZ.InGame.GameObjects.NPCs
             _lookRange = lookrange;
             _spawnCondition = spawnCondition;
             _dialogId = dialogId;
+            _animationKey = _dialogId + "Animation";
+            _moveKey       = _dialogId + "Move";
+            _jumpKey       = _dialogId + "Jump";
+            _rangeKey      = _dialogId + "Range";
+            _fadeKey       = _dialogId + "Fade";
             Animator = AnimatorSaveLoad.LoadAnimator("NPCs/" + animationId);
 
             if (Animator == null)
@@ -306,7 +320,7 @@ namespace ProjectZ.InGame.GameObjects.NPCs
             }
 
             // start new animation?
-            var animationString = _dialogId + "Animation";
+            var animationString = _animationKey;
             var animationValues = Game1.GameManager.SaveManager.GetString(animationString);
             if (animationValues != null)
             {
@@ -330,7 +344,7 @@ namespace ProjectZ.InGame.GameObjects.NPCs
             }
 
             // start moving?
-            var moveString = _dialogId + "Move";
+            var moveString = _moveKey;
             var moveValue = Game1.GameManager.SaveManager.GetString(moveString);
             if (moveValue != null)
             {
@@ -357,7 +371,7 @@ namespace ProjectZ.InGame.GameObjects.NPCs
             }
 
             // start jumping?
-            var jumpString = _dialogId + "Jump";
+            var jumpString = _jumpKey;
             var jumpValue = Game1.GameManager.SaveManager.GetString(jumpString);
             if (!string.IsNullOrEmpty(jumpValue))
             {
@@ -376,7 +390,7 @@ namespace ProjectZ.InGame.GameObjects.NPCs
             }
 
             // change look range?
-            var rangeString = _dialogId + "Range";
+            var rangeString = _rangeKey;
             var rangeValue = Game1.GameManager.SaveManager.GetString(rangeString);
             if (!string.IsNullOrEmpty(rangeValue))
             {
@@ -385,7 +399,7 @@ namespace ProjectZ.InGame.GameObjects.NPCs
             }
 
             // start fading away?
-            var fadeString = _dialogId + "Fade";
+            var fadeString = _fadeKey;
             var fadeValue = Game1.GameManager.SaveManager.GetString(fadeString);
             if (!string.IsNullOrEmpty(fadeValue))
             {

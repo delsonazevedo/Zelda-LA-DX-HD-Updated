@@ -86,9 +86,10 @@ namespace ProjectZ.InGame.GameObjects.Things
 
         private void UpdatePosition()
         {
-            var newPostion = _host.EntityPosition.Position + _offset;
-            _position = new CPosition(newPostion.X, newPostion.Y, 0);
-            EntityPosition.Set(_position.Position);
+            // _position and EntityPosition are the same CPosition instance (line 62).
+            // Mutate in place — allocating a fresh CPosition every frame for every
+            // shadow (dozens × 60 FPS) would exhaust the managed heap in minutes.
+            _position.Set(_host.EntityPosition.Position + _offset);
         }
 
         public void Destroy()

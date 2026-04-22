@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Threading;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
@@ -130,26 +130,44 @@ namespace ProjectZ.InGame.GameSystems
             Game1.GameManager.SaveManager.SetString("final_show", "1");
             Game1.GameManager.SaveManager.SetString("marin_state", "1");
 
-            // start loading the new map in a thread
-            _loadingThread = new Thread(o => ThreadLoading("overworld.map"));
-            _loadingThread.Start();
+            // start loading the new map synchronously
+            ThreadLoading("overworld.map");
         }
 
         private void ThreadLoading(string mapFileName)
         {
-            // load the map file
-            SaveLoadMap.LoadMap(mapFileName, Game1.GameManager.MapManager.NextMap);
+        #if SWITCH
+            GC.Collect(2, GCCollectionMode.Forced, true, true);
+            GC.WaitForPendingFinalizers();
+            bool noGcRegionStarted = false;
+            try { noGcRegionStarted = GC.TryStartNoGCRegion(64L * 1024 * 1024); }
+            catch { noGcRegionStarted = false; }
+        #endif
+            try
+            {
+                // load the map file
+                SaveLoadMap.LoadMap(mapFileName, Game1.GameManager.MapManager.NextMap);
 
-            // create the objects
-            Game1.GameManager.MapManager.NextMap.Objects.LoadObjects();
+                // create the objects
+                Game1.GameManager.MapManager.NextMap.Objects.LoadObjects();
 
-            // These damn birds are always causing me problems.
-            var ravenList = Game1.GameManager.MapManager.NextMap.Objects.GetObjectsOfType(typeof(EnemyRaven));
+                // These damn birds are always causing me problems.
+                var ravenList = Game1.GameManager.MapManager.NextMap.Objects.GetObjectsOfType(typeof(EnemyRaven));
 
-            // Completely disable them from being able to do anything.
-            foreach (EnemyRaven raven in ravenList)
-                raven.IsActive = false;
-            _finishedLoading = true;
+                // Completely disable them from being able to do anything.
+                foreach (EnemyRaven raven in ravenList)
+                    raven.IsActive = false;
+            }
+            finally
+            {
+                _finishedLoading = true;
+            #if SWITCH
+                if (noGcRegionStarted)
+                {
+                    try { GC.EndNoGCRegion(); } catch { }
+                }
+            #endif
+            }
         }
 
         private void FinishLoading()

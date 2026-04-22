@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
@@ -43,7 +43,9 @@ namespace ProjectZ.InGame.GameObjects.Base.Pools
 
             for (var y = 0; y < ComponentTiles.GetLength(1); y++)
                 for (var x = 0; x < ComponentTiles.GetLength(0); x++)
-                    ComponentTiles[x, y] = new DrawTile();
+                {
+                    try { ComponentTiles.SetValue(new DrawTile(), x, y); } catch { break; }
+                }
         }
 
         public void AddEntity(GameObject gameObject)
@@ -67,7 +69,9 @@ namespace ProjectZ.InGame.GameObjects.Base.Pools
 
             for (var y = top; y <= bottom; y++)
                 for (var x = left; x <= right; x++)
-                    ComponentTiles[x, y].DrawComponents.Add(gameObject.Components[DrawComponent.Index] as DrawComponent);
+                {
+                    try { ((DrawTile)ComponentTiles.GetValue(x, y)).DrawComponents.Add(gameObject.Components[DrawComponent.Index] as DrawComponent); } catch { }
+                }
 
             // update tile placement after the entity changes its position
             gameObject.EntityPosition.AddPositionListener(typeof(ComponentPool), position => UpdatePartition(gameObject));
@@ -96,7 +100,9 @@ namespace ProjectZ.InGame.GameObjects.Base.Pools
 
             for (var y = top; y <= bottom; y++)
                 for (var x = left; x <= right; x++)
-                    ComponentTiles[x, y].DrawComponents.Remove(gameObject.Components[DrawComponent.Index] as DrawComponent);
+                {
+                    try { ((DrawTile)ComponentTiles.GetValue(x, y)).DrawComponents.Remove(gameObject.Components[DrawComponent.Index] as DrawComponent); } catch { }
+                }
         }
 
         private void UpdatePartition(GameObject gameObject)
@@ -126,16 +132,22 @@ namespace ProjectZ.InGame.GameObjects.Base.Pools
             // remove the entity at the old position
             for (var y = top; y <= bottom; y++)
                 for (var x = left; x <= right; x++)
-                    if (!(leftNew <= x && x <= rightNew &&
-                       topNew <= y && y <= bottomNew))
-                        ComponentTiles[x, y].DrawComponents.Remove(gameObject.Components[DrawComponent.Index] as DrawComponent);
+                {
+                    if (!(leftNew <= x && x <= rightNew && topNew <= y && y <= bottomNew))
+                    {
+                        try { ((DrawTile)ComponentTiles.GetValue(x, y)).DrawComponents.Remove(gameObject.Components[DrawComponent.Index] as DrawComponent); } catch { }
+                    }
+                }
 
             // add the entity at the new position
             for (var y = topNew; y <= bottomNew; y++)
                 for (var x = leftNew; x <= rightNew; x++)
-                    if (!(left <= x && x <= right &&
-                          top <= y && y <= bottom))
-                        ComponentTiles[x, y].DrawComponents.Add(gameObject.Components[DrawComponent.Index] as DrawComponent);
+                {
+                    if (!(left <= x && x <= right && top <= y && y <= bottom))
+                    {
+                        try { ((DrawTile)ComponentTiles.GetValue(x, y)).DrawComponents.Add(gameObject.Components[DrawComponent.Index] as DrawComponent); } catch { }
+                    }
+                }
         }
 
         public void DrawPool(SpriteBatch spriteBatch, int posX, int posY, int width, int height, int startLayer, int endLayer)
@@ -159,8 +171,10 @@ namespace ProjectZ.InGame.GameObjects.Base.Pools
                 for (var y = top; y <= bottom; y++)
                     for (var x = left; x <= right; x++)
                     {
-                        ComponentTiles[x, y].DrawIndex = 0;
-                        ComponentTiles[x, y].DrawComponents.Sort();
+                        DrawTile tile = null;
+                        try { tile = (DrawTile)ComponentTiles.GetValue(x, y); } catch { continue; }
+                        tile.DrawIndex = 0;
+                        tile.DrawComponents.Sort();
                     }
             }
 
@@ -172,14 +186,15 @@ namespace ProjectZ.InGame.GameObjects.Base.Pools
 
                 for (; _noneTiledIndex < NoneTiledObjects.Count; _noneTiledIndex++)
                 {
-                    var gameObject = NoneTiledObjects[_noneTiledIndex];
-                    if (!gameObject.IsActive)
+                    DrawComponent drawComponent = null;
+                    try { drawComponent = NoneTiledObjects[_noneTiledIndex]; } catch { break; }
+                    if (!drawComponent.IsActive)
                         continue;
 
-                    if (gameObject.Layer > z)
+                    if (drawComponent.Layer > z)
                         break;
 
-                    gameObject.Draw(spriteBatch);
+                    drawComponent.Draw(spriteBatch);
                 }
             }
         }
@@ -191,22 +206,28 @@ namespace ProjectZ.InGame.GameObjects.Base.Pools
 
             for (var x = left; x <= right; x++)
             {
+                DrawTile tile = null;
+                try { tile = (DrawTile)ComponentTiles.GetValue(x, y); } catch { finishedX++; continue; }
+
                 // finished drawing the tile?
-                if (ComponentTiles[x, y].DrawIndex == ComponentTiles[x, y].DrawComponents.Count ||
-                    ComponentTiles[x, y].DrawComponents[ComponentTiles[x, y].DrawIndex].Layer > layer)
+                if (tile.DrawIndex == tile.DrawComponents.Count ||
+                    tile.DrawComponents[tile.DrawIndex].Layer > layer)
                 {
-                    ComponentTiles[x, y].DrawPosition = float.MaxValue;
+                    tile.DrawPosition = float.MaxValue;
                     finishedX++;
                 }
                 else
-                    ComponentTiles[x, y].DrawPosition =
-                        ComponentTiles[x, y].DrawComponents[ComponentTiles[x, y].DrawIndex].Position.Y;
+                    tile.DrawPosition =
+                        tile.DrawComponents[tile.DrawIndex].Position.Y;
             }
 
             while (finishedX <= right)
             {
+                DrawTile currentTile = null;
+                try { currentTile = (DrawTile)ComponentTiles.GetValue(currentX, y); } catch { currentX++; if (currentX > right) currentX = left; continue; }
+
                 // skip tile if it is already drawn
-                if (ComponentTiles[currentX, y].DrawPosition == float.MaxValue)
+                if (currentTile.DrawPosition == float.MaxValue)
                 {
                     currentX++;
                     if (currentX > right)
@@ -215,24 +236,36 @@ namespace ProjectZ.InGame.GameObjects.Base.Pools
                     continue;
                 }
 
-                while (ComponentTiles[currentX, y].DrawPosition < float.MaxValue)
+                while (currentTile.DrawPosition < float.MaxValue)
                 {
                     // TODO_Opt: this does only support components that are not split over more than one tile to the left or right of the Position.X tile
                     // tile on the left needs to be drawn first?
-                    if (left <= currentX - 1 && ComponentTiles[currentX - 1, y].DrawPosition < ComponentTiles[currentX, y].DrawPosition)
+                    if (left <= currentX - 1)
                     {
-                        currentX--;
-                        break;
+                        try 
+                        { 
+                            if (((DrawTile)ComponentTiles.GetValue(currentX - 1, y)).DrawPosition < currentTile.DrawPosition) 
+                            { 
+                                currentX--; 
+                                break; 
+                            } 
+                        } catch { }
                     }
                     // does the tile on the right need to be drawn first?
-                    if (currentX + 1 <= right && ComponentTiles[currentX, y].DrawPosition > ComponentTiles[currentX + 1, y].DrawPosition)
+                    if (currentX + 1 <= right)
                     {
-                        currentX++;
-                        break;
+                        try 
+                        { 
+                            if (currentTile.DrawPosition > ((DrawTile)ComponentTiles.GetValue(currentX + 1, y)).DrawPosition) 
+                            { 
+                                currentX++; 
+                                break; 
+                            } 
+                        } catch { }
                     }
 
                     // draw the object
-                    var drawComponent = ComponentTiles[currentX, y].DrawComponents[ComponentTiles[currentX, y].DrawIndex];
+                    var drawComponent = currentTile.DrawComponents[currentTile.DrawIndex];
                     var posX = (int)(drawComponent.Position.X / TileWidth);
                     var posY = (int)(drawComponent.Position.Y / TileHeight);
                     // make sure to only draw the component only one time
@@ -243,20 +276,20 @@ namespace ProjectZ.InGame.GameObjects.Base.Pools
                         drawComponent.Draw(spriteBatch);
                     }
 
-                    ComponentTiles[currentX, y].DrawIndex++;
+                    currentTile.DrawIndex++;
 
                     // all objects in the tile are drawn?
-                    if (ComponentTiles[currentX, y].DrawIndex == ComponentTiles[currentX, y].DrawComponents.Count ||
-                        ComponentTiles[currentX, y].DrawComponents[ComponentTiles[currentX, y].DrawIndex].Layer > layer)
+                    if (currentTile.DrawIndex == currentTile.DrawComponents.Count ||
+                        currentTile.DrawComponents[currentTile.DrawIndex].Layer > layer)
                     {
                         finishedX++;
-                        ComponentTiles[currentX, y].DrawPosition = float.MaxValue;
+                        currentTile.DrawPosition = float.MaxValue;
                         continue;
                     }
 
                     // update the draw position of the tile
-                    ComponentTiles[currentX, y].DrawPosition =
-                        ComponentTiles[currentX, y].DrawComponents[ComponentTiles[currentX, y].DrawIndex].Position.Y;
+                    currentTile.DrawPosition =
+                        currentTile.DrawComponents[currentTile.DrawIndex].Position.Y;
                 }
             }
         }

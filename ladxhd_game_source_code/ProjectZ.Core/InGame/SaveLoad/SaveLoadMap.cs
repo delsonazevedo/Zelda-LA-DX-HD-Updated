@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using ProjectZ.InGame.GameObjects;
@@ -110,11 +110,24 @@ namespace ProjectZ.InGame.SaveLoad
 
                 if (strLine == null) continue;
 
-                var strTiles = strLine.Split(',');
-
-                for (var x = 0; x < mapWidth; x++)
-                    Game1.GameManager.MapManager.CurrentMap.TileMap.ArrayTileMap[x, y, 0] =
-                        strTiles[x] == "" ? -1 : Int32.Parse(strTiles[x]);
+                int x = 0;
+                int start = 0;
+                while (start < strLine.Length && x < mapWidth)
+                {
+                    int end = strLine.IndexOf(',', start);
+                    if (end == -1) end = strLine.Length;
+                    if (end >= start)
+                    {
+                        var val = strLine.Substring(start, end - start);
+                        try
+                        {
+                            Game1.GameManager.MapManager.CurrentMap.TileMap.ArrayTileMap.SetValue(val == "" ? -1 : int.Parse(val), x, y, 0);
+                        }
+                        catch (IndexOutOfRangeException) { break; }
+                    }
+                    start = end + 1;
+                    x++;
+                }
             }
 
             reader.Close();
@@ -122,7 +135,10 @@ namespace ProjectZ.InGame.SaveLoad
             Game1.GameManager.MapManager.CurrentMap.HoleMap.ArrayTileMap = new int[mapWidth, mapHeight, 1];
             for (var y = 0; y < mapHeight; y++)
                 for (var x = 0; x < mapWidth; x++)
-                    Game1.GameManager.MapManager.CurrentMap.HoleMap.ArrayTileMap[x, y, 0] = -1;
+                {
+                    try { Game1.GameManager.MapManager.CurrentMap.HoleMap.ArrayTileMap.SetValue(-1, x, y, 0); }
+                    catch (IndexOutOfRangeException) { break; }
+                }
 
             // load the tileset texture
             Game1.GameManager.MapManager.CurrentMap.TileMap.SetTileset(Resources.GetTexture(tilesetName));
@@ -132,7 +148,10 @@ namespace ProjectZ.InGame.SaveLoad
             for (var z = 1; z < mapDepth; z++)
                 for (var y = 0; y < mapHeight; y++)
                     for (var x = 0; x < mapWidth; x++)
-                        Game1.GameManager.MapManager.CurrentMap.TileMap.ArrayTileMap[x, y, z] = -1;
+                    {
+                        try { Game1.GameManager.MapManager.CurrentMap.TileMap.ArrayTileMap.SetValue(-1, x, y, z); }
+                        catch (IndexOutOfRangeException) { break; }
+                    }
 
             Game1.GameManager.MapManager.CurrentMap.DigMap = new string[mapWidth, mapHeight];
         #endif
@@ -253,7 +272,10 @@ namespace ProjectZ.InGame.SaveLoad
 
             for (var y = 0; y < height; y++)
                 for (var x = 0; x < width; x++)
-                    holeMap.ArrayTileMap[x, y, 0] = -1;
+                {
+                    try { holeMap.ArrayTileMap.SetValue(-1, x, y, 0); }
+                    catch (IndexOutOfRangeException) { break; }
+                }
         }
 
         public static void SaveObjects(StreamWriter writer, ObjectManager objectManager)
@@ -297,7 +319,10 @@ namespace ProjectZ.InGame.SaveLoad
             var objectList = new string[objCount];
 
             for (var i = 0; i < objCount; i++)
-                objectList[i] = reader.ReadLine();
+            {
+                try { objectList.SetValue(reader.ReadLine(), i); }
+                catch (IndexOutOfRangeException) { break; }
+            }
 
             // read objects
             map.Objects.Clear();
@@ -373,10 +398,28 @@ namespace ProjectZ.InGame.SaveLoad
                 for (var y = 0; y < height; y++)
                 {
                     var strLine = reader.ReadLine();
-                    var strTiles = strLine?.Split(',');
+                    if (strLine == null) continue;
 
-                    for (var x = 0; x < width; x++)
-                        tileMap.ArrayTileMap[x, y, z] = strTiles[x] == "" ? -1 : int.Parse(strTiles[x]);
+                    int x = 0;
+                    int start = 0;
+                    while (start < strLine.Length && x < width)
+                    {
+                        int end = strLine.IndexOf(',', start);
+                        if (end == -1) end = strLine.Length;
+                        
+                        if (end >= start)
+                        {
+                            var val = strLine.Substring(start, end - start);
+                            try
+                            {
+                                tileMap.ArrayTileMap.SetValue(val == "" ? -1 : int.Parse(val), x, y, z);
+                            }
+                            catch (IndexOutOfRangeException) { break; }
+                        }
+                        
+                        start = end + 1;
+                        x++;
+                    }
                 }
         }
 

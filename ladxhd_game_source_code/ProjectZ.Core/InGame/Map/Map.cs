@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using Microsoft.Xna.Framework;
@@ -215,7 +215,9 @@ namespace ProjectZ.InGame.Map
             for (var z = 0; z < newTileMap.ArrayTileMap.GetLength(2); z++)
                 for (var y = 0; y < newTileMap.ArrayTileMap.GetLength(1); y++)
                     for (var x = 0; x < newTileMap.ArrayTileMap.GetLength(0); x++)
-                        newTileMap.ArrayTileMap[x, y, z] = -1;
+                    {
+                        try { newTileMap.ArrayTileMap.SetValue(-1, x, y, z); } catch { break; }
+                    }
 
             for (var z = 0; z < TileMap.ArrayTileMap.GetLength(2); z++)
             {
@@ -226,7 +228,9 @@ namespace ProjectZ.InGame.Map
                         if (0 <= posX + x && posX + x < newWidth &&
                             0 <= posY + y && posY + y < newHeight &&
                             0 <= z && z < depth)
-                            newTileMap.ArrayTileMap[posX + x, posY + y, z] = TileMap.ArrayTileMap[x, y, z];
+                        {
+                            try { newTileMap.ArrayTileMap.SetValue(TileMap.ArrayTileMap.GetValue(x, y, z), posX + x, posY + y, z); } catch { break; }
+                        }
                     }
                 }
             }
@@ -247,7 +251,9 @@ namespace ProjectZ.InGame.Map
             // Fill everything with empty strings so no cell is ever null.
             for (int y = 0; y < newHeight; y++)
                 for (int x = 0; x < newWidth; x++)
-                    newDigMap[x, y] = "";
+                {
+                    try { newDigMap.SetValue("", x, y); } catch { break; }
+                }
 
             // Copy old contents into the new map with offset, normalizing null -> "".
             if (DigMap != null)
@@ -262,7 +268,9 @@ namespace ProjectZ.InGame.Map
                     int ny = posY + y;
 
                     if (0 <= nx && nx < newWidth && 0 <= ny && ny < newHeight)
-                        newDigMap[nx, ny] = DigMap[x, y] ?? "";
+                    {
+                        try { newDigMap.SetValue(DigMap.GetValue(x, y) ?? "", nx, ny); } catch { break; }
+                    }
                 }
             }
 
@@ -397,9 +405,16 @@ namespace ProjectZ.InGame.Map
 
         public async Task ResetCurrentFieldHoleMap()
         {
-            // Delay the hole reset so it mostly goes unnoticed. 
+        #if SWITCH
+            // On Switch, avoid creating ThreadPool continuation tasks which
+            // interfere with GC suspension. Reset immediately on main thread.
+            ResetHoleTimer();
+            await Task.CompletedTask;
+        #else
+            // Delay the hole reset so it mostly goes unnoticed.
             await Task.Delay(250);
             ResetHoleTimer();
+        #endif
         }
 
         private void ResetHoleTimer()
@@ -417,7 +432,9 @@ namespace ProjectZ.InGame.Map
 
             for (int x = 0; x < sizeX; x++)
                 for (int y = 0; y < sizeY; y++)
-                    newArray[x, y, 0] = -1;
+                {
+                    try { newArray.SetValue(-1, x, y, 0); } catch { break; }
+                }
 
             // Replace the hole map with the temporary array.
             HoleMap.ArrayTileMap = newArray;

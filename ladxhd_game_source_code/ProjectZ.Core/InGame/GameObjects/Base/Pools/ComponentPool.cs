@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using Microsoft.Xna.Framework;
 
@@ -39,7 +39,9 @@ namespace ProjectZ.InGame.GameObjects.Base.Pools
 
             for (var y = 0; y < ComponentTiles.GetLength(1); y++)
                 for (var x = 0; x < ComponentTiles.GetLength(0); x++)
-                    ComponentTiles[x, y] = new ObjectTile();
+                {
+                    try { ComponentTiles.SetValue(new ObjectTile(), x, y); } catch { break; }
+                }
         }
 
         public void AddEntity(GameObject gameObject)
@@ -63,7 +65,9 @@ namespace ProjectZ.InGame.GameObjects.Base.Pools
 
             for (var y = top; y <= bottom; y++)
                 for (var x = left; x <= right; x++)
-                    ComponentTiles[x, y].GameObjects.Add(gameObject);
+                {
+                    try { ((ObjectTile)ComponentTiles.GetValue(x, y)).GameObjects.Add(gameObject); } catch { }
+                }
 
             // the pool position is needed to not add duplicates to the component list
             gameObject.EntityPoolPosition = new Point(left, top);
@@ -97,7 +101,9 @@ namespace ProjectZ.InGame.GameObjects.Base.Pools
 
             for (var y = top; y <= bottom; y++)
                 for (var x = left; x <= right; x++)
-                    ComponentTiles[x, y].GameObjects.Remove(gameObject);
+                {
+                    try { ((ObjectTile)ComponentTiles.GetValue(x, y)).GameObjects.Remove(gameObject); } catch { }
+                }
         }
 
         private void UpdatePartition(GameObject gameObject)
@@ -127,16 +133,22 @@ namespace ProjectZ.InGame.GameObjects.Base.Pools
             // remove the entity at the old position
             for (var y = top; y <= bottom; y++)
                 for (var x = left; x <= right; x++)
-                    if (!(leftNew <= x && x <= rightNew &&
-                       topNew <= y && y <= bottomNew))
-                        ComponentTiles[x, y].GameObjects.Remove(gameObject);
+                {
+                    if (!(leftNew <= x && x <= rightNew && topNew <= y && y <= bottomNew))
+                    {
+                        try { ((ObjectTile)ComponentTiles.GetValue(x, y)).GameObjects.Remove(gameObject); } catch { }
+                    }
+                }
 
             // add the entity at the new position
             for (var y = topNew; y <= bottomNew; y++)
                 for (var x = leftNew; x <= rightNew; x++)
-                    if (!(left <= x && x <= right &&
-                          top <= y && y <= bottom))
-                        ComponentTiles[x, y].GameObjects.Add(gameObject);
+                {
+                    if (!(left <= x && x <= right && top <= y && y <= bottom))
+                    {
+                        try { ((ObjectTile)ComponentTiles.GetValue(x, y)).GameObjects.Add(gameObject); } catch { }
+                    }
+                }
 
             // the pool position is needed to not add duplicates to the component list
             gameObject.EntityPoolPosition = new Point(leftNew, topNew);
@@ -156,8 +168,13 @@ namespace ProjectZ.InGame.GameObjects.Base.Pools
 
             for (var y = top; y <= bottom; y++)
                 for (var x = left; x <= right; x++)
-                    foreach (var gameObject in ComponentTiles[x, y].GameObjects)
+                {
+                    ObjectTile tile = null;
+                    try { tile = (ObjectTile)ComponentTiles.GetValue(x, y); } catch { continue; }
+                    for (int i = 0; i < tile.GameObjects.Count; i++)
                     {
+                        GameObject gameObject = null;
+                        try { gameObject = tile.GameObjects[i]; } catch { break; }
                         // check to not add objects more than once
                         if (gameObject.EntityPoolPosition.X == x && gameObject.EntityPoolPosition.Y == y ||
                             x == left && y == top ||
@@ -165,9 +182,14 @@ namespace ProjectZ.InGame.GameObjects.Base.Pools
                             x == left && gameObject.EntityPoolPosition.Y == y)
                             gameObjectList.Add(gameObject);
                     }
+                }
 
-            foreach (var gameObject in NoneTiledObjects)
+            for (int i = 0; i < NoneTiledObjects.Count; i++)
+            {
+                GameObject gameObject = null;
+                try { gameObject = NoneTiledObjects[i]; } catch { break; }
                 gameObjectList.Add(gameObject);
+            }
         }
 
         public GameObject GetObjectOfType(int recLeft, int recTop, int recWidth, int recHeight, Type type)
@@ -184,8 +206,13 @@ namespace ProjectZ.InGame.GameObjects.Base.Pools
 
             for (var y = top; y <= bottom; y++)
                 for (var x = left; x <= right; x++)
-                    foreach (var gameObject in ComponentTiles[x, y].GameObjects)
+                {
+                    ObjectTile tile = null;
+                    try { tile = (ObjectTile)ComponentTiles.GetValue(x, y); } catch { continue; }
+                    for (int i = 0; i < tile.GameObjects.Count; i++)
                     {
+                        GameObject gameObject = null;
+                        try { gameObject = tile.GameObjects[i]; } catch { break; }
                         // check to not add objects more than once
                         if ((gameObject.EntityPoolPosition.X == x && gameObject.EntityPoolPosition.Y == y ||
                             x == left && y == top ||
@@ -194,10 +221,15 @@ namespace ProjectZ.InGame.GameObjects.Base.Pools
                             gameObject.GetType() == type)
                             return gameObject;
                     }
+                }
 
-            foreach (var gameObject in NoneTiledObjects)
+            for (int i = 0; i < NoneTiledObjects.Count; i++)
+            {
+                GameObject gameObject = null;
+                try { gameObject = NoneTiledObjects[i]; } catch { break; }
                 if (gameObject.GetType() == type)
                     return gameObject;
+            }
 
             return null;
         }
@@ -216,8 +248,13 @@ namespace ProjectZ.InGame.GameObjects.Base.Pools
 
             for (var y = top; y <= bottom; y++)
                 for (var x = left; x <= right; x++)
-                    foreach (var gameObject in ComponentTiles[x, y].GameObjects)
+                {
+                    ObjectTile tile = null;
+                    try { tile = (ObjectTile)ComponentTiles.GetValue(x, y); } catch { continue; }
+                    for (int i = 0; i < tile.GameObjects.Count; i++)
                     {
+                        GameObject gameObject = null;
+                        try { gameObject = tile.GameObjects[i]; } catch { break; }
                         if ((gameObject.ComponentsMask & componentMask) != 0 &&
                             (gameObject.EntityPoolPosition.X == x && gameObject.EntityPoolPosition.Y == y ||
                              x == left && y == top ||
@@ -225,10 +262,15 @@ namespace ProjectZ.InGame.GameObjects.Base.Pools
                              x == left && gameObject.EntityPoolPosition.Y == y))
                             gameObjectList.Add(gameObject);
                     }
+                }
 
-            foreach (var gameObject in NoneTiledObjects)
+            for (int i = 0; i < NoneTiledObjects.Count; i++)
+            {
+                GameObject gameObject = null;
+                try { gameObject = NoneTiledObjects[i]; } catch { break; }
                 if ((gameObject.ComponentsMask & componentMask) != 0)
                     gameObjectList.Add(gameObject);
+            }
         }
     }
 }

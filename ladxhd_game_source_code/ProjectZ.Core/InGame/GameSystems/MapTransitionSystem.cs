@@ -49,6 +49,50 @@ namespace ProjectZ.InGame.GameSystems
         private Exception _loadingException;
         private volatile bool _finishedLoading;
 
+    #if SWITCH
+        // Spans ThreadLoading through FinishLoading to cover all heavy allocation
+        // during map load. The GC cannot safely run mid-load on Switch because
+        // PalHijack cannot suspend threads reliably, and mark_object_simple1 then
+        // reads half-constructed object headers and crashes.
+        private bool _switchNoGcActive;
+
+        private void SwitchBeginNoGcRegion()
+        {
+            if (_switchNoGcActive)
+                return;
+            GC.Collect(2, GCCollectionMode.Forced, true, true);
+            GC.WaitForPendingFinalizers();
+            // 8 MB is a conservative budget that TryStartNoGCRegion can usually satisfy
+            // on a fragmented heap. Larger values (32, 64 MB) frequently fail with
+            // OOM and leave the region inactive — which is exactly what we saw in the
+            // crash reports where mark_object_simple1 kept firing.
+            try { _switchNoGcActive = GC.TryStartNoGCRegion(8L * 1024 * 1024); }
+            catch { _switchNoGcActive = false; }
+            try
+            {
+                System.IO.File.AppendAllText(
+                    "sdmc:/switch/zelda-ladxhd/gc_debug.txt",
+                    $"[{DateTime.Now:HH:mm:ss}] NoGCRegion begin: {_switchNoGcActive}\n");
+            }
+            catch { }
+        }
+
+        private void SwitchEndNoGcRegion()
+        {
+            if (!_switchNoGcActive)
+                return;
+            _switchNoGcActive = false;
+            try { GC.EndNoGCRegion(); } catch { }
+            try
+            {
+                System.IO.File.AppendAllText(
+                    "sdmc:/switch/zelda-ladxhd/gc_debug.txt",
+                    $"[{DateTime.Now:HH:mm:ss}] NoGCRegion end\n");
+            }
+            catch { }
+        }
+    #endif
+
         private bool _centerCamera;
         private bool _fullColorMode;
         private bool _knockoutTransition;
@@ -138,8 +182,22 @@ namespace ProjectZ.InGame.GameSystems
                         // Log the error and reset the transition so the game can continue.
                         System.Diagnostics.Debug.WriteLine(
                             $"[MapTransition] Loading thread failed: {_loadingException}");
+
+                        try { System.IO.File.WriteAllText("sdmc:/switch/zelda-ladxhd/map_loading_error.txt", _loadingException.ToString()); } catch { }
+
                         _loadingException = null;
                         CurrentState = TransitionState.Idle;
+
+                        // Unfreeze player and reset state so they don't get softlocked.
+                        EndTransition();
+
+                        // Move the player slightly backwards to prevent immediate re-triggering of the door.
+                        var pushBack = new Microsoft.Xna.Framework.Vector2(
+                            MapManager.ObjLink.Direction == 0 ? -4 : (MapManager.ObjLink.Direction == 2 ? 4 : 0),
+                            MapManager.ObjLink.Direction == 1 ? 4 : (MapManager.ObjLink.Direction == 3 ? -4 : 0)
+                        );
+                        MapManager.ObjLink.SetPosition(MapManager.ObjLink.EntityPosition.Position + pushBack);
+
                         return;
                     }
 
@@ -390,9 +448,8 @@ namespace ProjectZ.InGame.GameSystems
                 StartKnockoutTransition = false;
                 KnockoutTransition();
             }
-            // Start loading the new map in a thread.
-            _loadingThread = new Thread(o => ThreadLoading(mapFileName));
-            _loadingThread.Start();
+            // Start loading the new map synchronously.
+            ThreadLoading(mapFileName);
         }
 
         public void DreamTransition()
@@ -448,6 +505,13 @@ namespace ProjectZ.InGame.GameSystems
 
         public void ThreadLoading(string mapFileName)
         {
+            // NOTE: Do NOT wrap this in GC.TryStartNoGCRegion on Switch.
+            // ThreadLoading is called from Update and returns quickly, but FinishLoading
+            // doesn't run until several frames later (after the black-screen delay).
+            // During those frames, ObjectManager.Update keeps allocating (String.Concat
+            // inside NPC OnKeyChange handlers, closures, etc.) and would eat the NoGC
+            // budget, triggering OutOfMemoryException on any normal allocation.
+            // NoGCRegion is set up inside FinishLoading and closed in the same frame.
             try
             {
                 Thread.Sleep(75);

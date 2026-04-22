@@ -32,9 +32,9 @@ echo Linking...
   -T %PROJECT%\AOT_switch.ld ^
   -Wl,--wrap=write -Wl,--wrap=main -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc ^
   -Wl,--wrap=pthread_create -Wl,--wrap=RaiseFailFastException -Wl,--wrap=abort ^
-  -Wl,--wrap=PalHijack ^
   -Wl,--wrap=glGetString -Wl,--wrap=SDL_GL_GetProcAddress ^
   -Wl,--wrap=opendir -Wl,--wrap=SDL_PollEvent ^
+  -Wl,--wrap=PalHijack ^
   -o %PROJECT%\bin\SwitchRelease\ProjectZ.Switch.elf ^
   %PROJECT%\obj\nativeaot_shims.o ^
   %PROJECT%\obj\crypto_stubs.o ^

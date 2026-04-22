@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Globalization;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
@@ -33,13 +33,18 @@ namespace ProjectZ.InGame.SaveLoad
 
             for (var i = 0; i < objParameter.Length; i++)
             {
-                var parameter = objParameter[i];
+                object parameter;
+                try { parameter = objParameter.GetValue(i); } catch { break; }
 
                 // arrays need to be cloned
                 if (parameter is Array recArray)
-                    outParameter[i + 3] = recArray.Clone();
+                {
+                    try { outParameter.SetValue(recArray.Clone(), i + 3); } catch { break; }
+                }
                 else
-                    outParameter[i + 3] = parameter;
+                {
+                    try { outParameter.SetValue(parameter, i + 3); } catch { break; }
+                }
             }
 
             return outParameter;
@@ -61,8 +66,20 @@ namespace ProjectZ.InGame.SaveLoad
 
             var parCount = Math.Min(parameters.Length, parameterArray.Length);
             for (var i = 3; i < parCount; i++)
-                if (parameters[i].Length > 0)
-                    parameterArray[i] = ConvertToObject(parameters[i], GameObjectTemplates.GameObjectParameter[objectIndex][i].ParameterType);
+            {
+                string p_i;
+                try { p_i = (string)parameters.GetValue(i); } catch { break; }
+                
+                if (p_i.Length > 0)
+                {
+                    try
+                    {
+                        var paramType = GameObjectTemplates.GameObjectParameter[objectIndex][i].ParameterType;
+                        parameterArray.SetValue(ConvertToObject(p_i, paramType), i);
+                    }
+                    catch { break; }
+                }
+            }
 
             return parameterArray;
         }
@@ -79,8 +96,20 @@ namespace ProjectZ.InGame.SaveLoad
 
             var length = MathHelper.Min(parameters.Length, parameterArray.Length - 3);
             for (var i = 0; i < length; i++)
-                if (parameters[i].Length > 0)
-                    parameterArray[i + 3] = ConvertToObject(parameters[i], GameObjectTemplates.GameObjectParameter[objectIndex][i + 3].ParameterType);
+            {
+                string p_i;
+                try { p_i = (string)parameters.GetValue(i); } catch { break; }
+
+                if (p_i.Length > 0)
+                {
+                    try
+                    {
+                        var paramType = GameObjectTemplates.GameObjectParameter[objectIndex][i + 3].ParameterType;
+                        parameterArray.SetValue(ConvertToObject(p_i, paramType), i + 3);
+                    }
+                    catch { break; }
+                }
+            }
 
             return parameterArray;
         }

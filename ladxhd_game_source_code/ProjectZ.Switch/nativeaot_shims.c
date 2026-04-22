@@ -333,15 +333,10 @@ void __wrap_RaiseFailFastException(void) {
 int __wrap_PalHijack(void *pThread, void *callback, void *pCallbackContext) {
     (void)pThread; (void)callback; (void)pCallbackContext;
     /* Signal-based thread hijacking is not supported on Switch HOS.
-       Instead of signalling, yield the CPU repeatedly so that cooperative
-       managed threads (e.g. the NativeAOT finalizer thread) have time to
-       reach their next GC safepoint poll and self-suspend voluntarily.
-       Without this yield, the GC can begin the mark phase while the
-       finalizer thread is mid-managed-code, causing null vtable reads
-       (Data Abort at address 0) in mark_object_simple1.
-       32 yields ≈ 0.5-2 ms per GC collection — acceptable stutter cost. */
-    for (int i = 0; i < 32; i++) sched_yield();
-    return 0; /* 0 = thread is now expected to be at a safepoint */
+       Return -1 to tell NativeAOT that hijacking failed.
+       NativeAOT will then gracefully fallback to cooperative thread suspension,
+       waiting for the managed thread to reach a GC Poll (RhpGcPoll) or P/Invoke. */
+    return -1;
 }
 
 /* ========================================================================== */
@@ -605,15 +600,23 @@ void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
     (void)prot; (void)fd; (void)offset;
     if (length == 0) return (void*)(uintptr_t)-1;
 
-    /* MAP_FIXED = GC committing sub-pages from an already-allocated block. */
+    /* MAP_FIXED = GC committing sub-pages from an already-allocated block.
+       POSIX/Linux MAP_ANON semantics: committed pages MUST be zero-filled.
+       Since our munmap is a no-op (we can't free sub-ranges of aligned_alloc),
+       pages may hold stale object data from before they were decommitted.
+       The GC's mark phase walks heap segments linearly and misinterprets
+       that stale data as live objects, reading garbage MT pointers and
+       crashing in mark_object_simple1.
+       Zero the memory on every commit to restore POSIX semantics. */
     if (flags & GLIBC_MAP_FIXED) {
         if (!addr) return (void*)(uintptr_t)-1;
+        memset(addr, 0, length);
         return addr;
     }
 
-    size_t aligned = (length + 0xFFFULL) & ~0xFFFULL;
+    size_t aligned = (length + 0xFFFFFFULL) & ~0xFFFFFFULL;
 
-    void *p = aligned_alloc(0x1000, aligned);
+    void *p = aligned_alloc(0x1000000, aligned);
 
     /* DIAGNOSTIC: always log every non-MAP_FIXED mmap so we can see the GC's
        allocation pattern even after boot_complete. Remove once stable. */
@@ -1365,7 +1368,24 @@ int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
     thunk_arg->start_routine = start_routine;
     thunk_arg->arg = arg;
     thunk_arg->tls_block = tls;
-    return __real_pthread_create(thread, attr, _pthread_thunk, thunk_arg);
+
+    /* FORCE 1MB STACK SIZE TO PREVENT STACK OVERFLOWS CORRUPTING ThreadVars */
+    pthread_attr_t forced_attr;
+    if (attr) {
+        forced_attr = *attr;
+    } else {
+        pthread_attr_init(&forced_attr);
+    }
+    /* Set stack size to 1MB. If the original attr had a smaller stack, this overrides it. */
+    pthread_attr_setstacksize(&forced_attr, 1024 * 1024);
+
+    int rc = __real_pthread_create(thread, &forced_attr, _pthread_thunk, thunk_arg);
+    
+    if (!attr) {
+        pthread_attr_destroy(&forced_attr);
+    }
+    
+    return rc;
 }
 
 /* ========================================================================== */
@@ -1673,9 +1693,12 @@ long syscall(long number, ...) {
             ptr[0] = 1000;                // uptime
             ptr[4] = 262144;              // totalram (1GB in 4KB pages if mem_unit=4096)
             ptr[5] = 262144;              // freeram
-            // On aarch64, mem_unit is at offset 12*8 = 96
-            unsigned int *uptr = (unsigned int *)((char*)info + 96);
-            *uptr = 4096;                 // mem_unit = 4096
+            // On aarch64, mem_unit is usually at offset 104, but just to be safe, 
+            // since the system might have a different ABI layout, we write it to both 96 and 104
+            unsigned int *uptr1 = (unsigned int *)((char*)info + 96);
+            unsigned int *uptr2 = (unsigned int *)((char*)info + 104);
+            *uptr1 = 4096;
+            *uptr2 = 4096;
         }
         return 0;
     }
@@ -1717,3 +1740,5 @@ void __wrap_abort(void) {
     }
     __builtin_trap();
 }
+
+

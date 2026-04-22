@@ -121,20 +121,27 @@ namespace ProjectZ.InGame.Map
         {
             // When game objects are needed, this combines both ObjectList and ObjectListB into a single list.
             var objectList = new List<GameObjectItem>{ };
-            foreach (var obj in ObjectList)
+            for (int i = 0; i < ObjectList.Count; i++)
+            {
+                GameObjectItem obj = null;
+                try { obj = ObjectList[i]; } catch { break; }
                 objectList.Add(obj);
-            foreach (var obj in ObjectListB)
+            }
+            for (int i = 0; i < ObjectListB.Count; i++)
+            {
+                GameObjectItem obj = null;
+                try { obj = ObjectListB[i]; } catch { break; }
                 objectList.Add(obj);
+            }
             return objectList;
         }
 
         public void LoadObjects()
         {
-            // Force a GC collection before loading the new map's objects.
-            // On platforms without background GC (e.g. Switch with gcConcurrent=0),
-            // managed objects from the previous map would otherwise stay live until
-            // the next automatic collection, causing OOM when allocating closures
-            // for the new map's position listeners during AddObjectToMap.
+            // Force a GC collection before loading the new map's objects so
+            // closures/listeners from the previous map don't pile up.
+            // Safe on Switch now that mmap MAP_FIXED zeroes pages (see
+            // nativeaot_shims.c) and PalHijack is wrapped to return -1.
             GC.Collect();
             GC.WaitForPendingFinalizers();
             GC.Collect();
@@ -153,10 +160,12 @@ namespace ProjectZ.InGame.Map
 
             // You would think it would be okay to just merge the lists and run a single loop
             // but NO it does NOT work and breaks the interaction between hole maps/rocks/flowers.
-            foreach (var gameObj in ObjectList)
+            for (int i = 0; i < ObjectList.Count; i++)
             {
                 try
                 {
+                    GameObjectItem gameObj = null;
+                    try { gameObj = ObjectList[i]; } catch { break; }
                     var gameObject = GetGameObject(Owner, gameObj.Index, gameObj.Parameter);
                     AddObjectToMap(gameObject, false);
                 }
@@ -165,20 +174,22 @@ namespace ProjectZ.InGame.Map
                     // On NativeAOT, a constructor exception propagates unhandled to FailFast.
                     // Skip the bad object and continue loading the rest of the map.
                     System.Diagnostics.Debug.WriteLine(
-                        $"[LoadObjects] Error creating object '{gameObj.Index}': {ex.GetType().Name}: {ex.Message}");
+                        $"[LoadObjects] Error creating object");
                 }
             }
-            foreach (var gameObj in ObjectListB)
+            for (int i = 0; i < ObjectListB.Count; i++)
             {
                 try
                 {
+                    GameObjectItem gameObj = null;
+                    try { gameObj = ObjectListB[i]; } catch { break; }
                     var gameObject = GetGameObject(Owner, gameObj.Index, gameObj.Parameter);
                     AddObjectToMap(gameObject, true);
                 }
                 catch (Exception ex)
                 {
                     System.Diagnostics.Debug.WriteLine(
-                        $"[LoadObjects] Error creating alt-object '{gameObj.Index}': {ex.GetType().Name}: {ex.Message}");
+                        $"[LoadObjects] Error creating object B");
                 }
             }
             // done after calling the constructors before the init methode
@@ -342,9 +353,11 @@ namespace ProjectZ.InGame.Map
                 // ObjChest is adding to the SpawnObjects list in it's init method
                 for (var index = 0; index < SpawnObjects.Count; index++)
                 {
+                    GameObject obj = null;
+                    try { obj = SpawnObjects[index]; } catch { break; }
                     if (!suppressInit)
-                        SpawnObjects[index].Init();
-                    AddObjectToMap(SpawnObjects[index], false);
+                        obj.Init();
+                    AddObjectToMap(obj, false);
                 }
                 SpawnObjects.Clear();
             }
@@ -382,7 +395,8 @@ namespace ProjectZ.InGame.Map
             for (int readIndex = 0; readIndex < gameObjectList.Count; readIndex++)
             {
                 // Get the current loop object and it's current entity position if it exists.
-                var obj = gameObjectList[readIndex];
+                GameObject obj = null;
+                try { obj = gameObjectList[readIndex]; } catch { break; }
                 var entityPos = obj?.EntityPosition;
 
                 // Remove when entity position exists and object is outside current field.
@@ -422,14 +436,14 @@ namespace ProjectZ.InGame.Map
             // Always update certain objects that are flagged as "always animate".
             for (int i = 0; i < AlwaysAnimateObjectsTemp.Count; i++)
             {
-                var gameObject = AlwaysAnimateObjectsTemp[i];
+                GameObject gameObject = null; try { gameObject = AlwaysAnimateObjectsTemp[i]; } catch { break; }
                 if (gameObject != null && !gameObject.IsDead && _updateGameObjectsSet.Add(gameObject))
                     _updateGameObjects.Add(gameObject);
             }
             // Update all game object update components in the list.
             for (int i = 0; i < _updateGameObjects.Count; i++)
             {
-                var gameObject = _updateGameObjects[i];
+                GameObject gameObject = null; try { gameObject = _updateGameObjects[i]; } catch { break; }
                 if (!gameObject.IsActive)
                     continue;
 
@@ -472,14 +486,15 @@ namespace ProjectZ.InGame.Map
             // Always include certain objects that are flagged as "always animate".
             for (int i = 0; i < AlwaysAnimateObjectsTemp.Count; i++)
             {
-                var gameObject = AlwaysAnimateObjectsTemp[i];
+                GameObject gameObject = null;
+                try { gameObject = AlwaysAnimateObjectsTemp[i]; } catch { break; }
                 if (gameObject != null && !gameObject.IsDead && _collidingObjectsSet.Add(gameObject))
                     _collidingObjects.Add(gameObject);
             }
             // Update all game object collision components in the list.
             for (int i = 0; i < _collidingObjects.Count; i++)
             {
-                var gameObject = _collidingObjects[i];
+                GameObject gameObject = null; try { gameObject = _collidingObjects[i]; } catch { break; }
 
                 if (!gameObject.IsActive) { continue; }
 
@@ -509,14 +524,15 @@ namespace ProjectZ.InGame.Map
             // Always include certain objects that are flagged as "always animate".
             for (int i = 0; i < AlwaysAnimateObjectsTemp.Count; i++)
             {
-                var gameObject = AlwaysAnimateObjectsTemp[i];
+                GameObject gameObject = null;
+                try { gameObject = AlwaysAnimateObjectsTemp[i]; } catch { break; }
                 if (gameObject != null && !gameObject.IsDead && _damageFieldObjectsSet.Add(gameObject))
                     _damageFieldObjects.Add(gameObject);
             }
             // Update all game object damage field components in the list.
             for (int i = 0; i < _damageFieldObjects.Count; i++)
             {
-                var gameObject = _damageFieldObjects[i];
+                GameObject gameObject = null; try { gameObject = _damageFieldObjects[i]; } catch { break; }
 
                 if (!gameObject.IsActive) { continue; }
 
@@ -535,16 +551,22 @@ namespace ProjectZ.InGame.Map
             // Remove the object from the always animate list.
             lock (_alwaysAnimateLock)
             {
-                foreach (var gameObject in DeleteObjects)
+                for (int i = 0; i < DeleteObjects.Count; i++)
                 {
+                    GameObject gameObject = null;
+                    try { gameObject = DeleteObjects[i]; } catch { break; }
                     _alwaysAnimateSet.Remove(gameObject);
                     AlwaysAnimateObjectsMain.Remove(gameObject);
                 }
             }
 
             // Remove the object from the game.
-            foreach (var gameObject in DeleteObjects)
+            for (int i = 0; i < DeleteObjects.Count; i++)
+            {
+                GameObject gameObject = null;
+                try { gameObject = DeleteObjects[i]; } catch { break; }
                 RemoveObject(gameObject);
+            }
 
             DeleteObjects.Clear();
         }
@@ -800,8 +822,10 @@ namespace ProjectZ.InGame.Map
             });
             for (var i = 0; i < _lightObjectList.Count; i++)
             {
-                if (_lightObjectList[i].IsActive)
-                    (_lightObjectList[i].Components[LightDrawComponent.Index] as LightDrawComponent)?.Draw(spriteBatch);
+                GameObject obj = null;
+                try { obj = _lightObjectList[i]; } catch { break; }
+                if (obj.IsActive)
+                    (obj.Components[LightDrawComponent.Index] as LightDrawComponent)?.Draw(spriteBatch);
             }
         }
 
@@ -949,8 +973,12 @@ namespace ProjectZ.InGame.Map
             _objectTypeList.Clear();
 
             for (var i = 0; i < _poolSpawnedObjects.Count; i++)
-                if (_poolSpawnedObjects[i].GetType() == type)
-                    _objectTypeList.Add(_poolSpawnedObjects[i]);
+            {
+                GameObject obj = null;
+                try { obj = _poolSpawnedObjects[i]; } catch { break; }
+                if (obj.GetType() == type)
+                    _objectTypeList.Add(obj);
+            }
 
             return _objectTypeList;
         }
@@ -1027,7 +1055,8 @@ namespace ProjectZ.InGame.Map
             // Check each object to see if it is colliding.
             for (int i = 0; i < _collisionObjects.Count; i++)
             {
-                var gameObject = _collisionObjects[i];
+                GameObject gameObject = null;
+                try { gameObject = _collisionObjects[i]; } catch { break; }
 
                 if (!gameObject.IsActive)
                     continue;
