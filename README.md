@@ -83,8 +83,14 @@ All software is Windows only aside from the game which has been ported to Androi
 
 The game is built with the latest version of [MonoGame](https://monogame.net/).
 
-## About This Fork
+## About This Fork (Author)
 
 I am a terrible programmer, but I have a love for this game. A ton of forks popped up, some with fixes, but nowhere were they all centralized. This fork attempted to find and implement all the various fixes and improvements spread across the other various forks. Once that was done, I started tackling the issues from the repository this was cloned from. And after that was done, I worked on anything else I could find that would make the game feel more like the original game.
 
 Feel free to commit any potential fixes as a PR. There are no coding guidelines and any style is welcome as long as the code either fixes something broken or makes the game behave closer to the original. But do try to at least keep it neat.
+
+## About This Fork (Me)
+
+This fork aims to bring the possibility of playing this port on the Nintendo Switch.
+
+All credit for this belongs to the project authors.
