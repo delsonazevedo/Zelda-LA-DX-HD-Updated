@@ -106,10 +106,14 @@ static void _early_log_init(void) {
     extern char _start[];
     s_module_base = (void *)_start;
 
-    /* GCHeapHardLimit: the decimal value "8000000" (~7.6MB) keeps the GC in
-       a conservative mode for segment sizing on Switch.
-       DO NOT change to a valid hex value without ensuring mmap can handle it. */
-    setenv("DOTNET_GCHeapHardLimit", "8000000", 1);
+    /* GCHeapHardLimit: 16 MB (decimal "16000000") — the practical maximum.
+       Scaling table (confirmed on hardware):
+       - 8 MB  limit -> 656 MB mmap   (ratio ~82x, works)
+       - 16 MB limit -> 1776 MB mmap  (ratio ~111x, works)
+       - 24 MB limit -> 2896 MB mmap  (ratio ~121x, FAILS — exceeds Switch ~3GB)
+       - 512 MB limit -> 106 GB       (FAILS spectacularly)
+       Stay at 16 MB; rely on Draw try/catch for OOM during post-load. */
+    setenv("DOTNET_GCHeapHardLimit", "16000000", 1);
 
     /* CRITICAL: Disable concurrent (background) GC.
        The NativeAOT workstation GC uses PalHijack() to suspend game threads

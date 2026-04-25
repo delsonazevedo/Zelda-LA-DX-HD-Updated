@@ -465,7 +465,20 @@ namespace ProjectZ.InGame.Map
 
                 // notify key listeners if a key value was changed
                 foreach (var listener in _keyChangeListeners)
+                {
+                #if SWITCH
+                    // Pragmatic stability fix on Switch: many NPC OnKeyChange
+                    // handlers do `_dialogId + "Suffix"` string concatenations.
+                    // Under heap pressure, those allocations throw OOM that
+                    // propagates up to FailFast and crashes the game.
+                    // Properly fixing each NPC class would require rewriting
+                    // most NPC handlers; this catch absorbs the per-listener
+                    // failure without taking down the whole game.
+                    try { listener(); } catch { }
+                #else
                     listener();
+                #endif
+                }
             }
         }
 

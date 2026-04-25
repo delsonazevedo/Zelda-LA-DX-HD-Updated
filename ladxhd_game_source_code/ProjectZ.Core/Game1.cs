@@ -614,20 +614,6 @@ namespace ProjectZ
             }
             if (!_firstFrameDrawn)
             {
-            #if SWITCH
-                try {
-                    var pp = GraphicsDevice.PresentationParameters;
-                    System.IO.File.WriteAllText("sdmc:/switch/zelda-ladxhd/debug_resolution.txt",
-                        $"BackBuffer: {pp.BackBufferWidth}x{pp.BackBufferHeight}\n" +
-                        $"Window.ClientBounds: {Window.ClientBounds.Width}x{Window.ClientBounds.Height}\n" +
-                        $"WindowWidth/Height: {WindowWidth}x{WindowHeight}\n" +
-                        $"RenderWidth/Height: {RenderWidth}x{RenderHeight}\n" +
-                        $"GameScale: {GameSettings.GameScale}\n" +
-                        $"MaxGameScale: {MaxGameScale}\n" +
-                        $"CameraScale: {MapManager.Camera.Scale}\n" +
-                        $"Viewport: {GraphicsDevice.Viewport.Width}x{GraphicsDevice.Viewport.Height}\n");
-                } catch { }
-            #endif
             }
             _firstFrameDrawn = true;
 

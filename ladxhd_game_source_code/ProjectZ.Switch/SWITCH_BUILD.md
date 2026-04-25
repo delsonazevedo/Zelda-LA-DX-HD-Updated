@@ -150,8 +150,8 @@ ProjectZ.Switch.nro (Switch homebrew, ~33MB)
 ### Logs on SD Card
 The NRO writes diagnostic logs to `sdmc:/switch/zelda-ladxhd/`:
 - `boot.log` - Full boot sequence, SDL init, GL version, shader compilation
-- `debug_resolution.txt` - BackBuffer size, GameScale, Viewport
-- `debug_intro.txt` - Texture loading diagnostics
+- `native_stderr.log` - C# unhandled exceptions / stderr redirect
+- Atmosphère crash reports - `01XXXXXXXXX_05c9a9099511f000.log` in the switch root if the process aborts
 
 ### Common Issues
 - **NativeAOT ILC fails with "Cross-OS not supported"**: The csproj has `DisableUnsupportedError=true` which bypasses this. The clang link step will still fail (expected).

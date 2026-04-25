@@ -266,22 +266,7 @@ namespace ProjectZ.InGame.Things
 
             // base first
             var introPath = GameFS.NormalizePath(Path.Combine(Values.PathDataFolder, "Intro"));
-        #if SWITCH
-            try {
-                System.IO.File.WriteAllText("sdmc:/switch/zelda-ladxhd/debug_intro.txt",
-                    $"introPath={introPath}\nBaseDir={AppContext.BaseDirectory}\n" +
-                    $"Exists={System.IO.Directory.Exists(introPath)}\n" +
-                    $"IsDir={GameFS.IsDirectory(introPath)}\n" +
-                    $"TextureCount_before={TextureList.Count}");
-            } catch { }
-        #endif
             LoadTexturesFromFolder(introPath, false);
-        #if SWITCH
-            try {
-                System.IO.File.AppendAllText("sdmc:/switch/zelda-ladxhd/debug_intro.txt",
-                    $"\nTextureCount_after={TextureList.Count}");
-            } catch { }
-        #endif
 
             // mods second
             var graphicsModsPath = GameFS.NormalizePath(Values.PathGraphicsMods);
